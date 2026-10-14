@@ -42,4 +42,8 @@ dashboard.db-journal
 
 # Superpowers session state (keep mockup content, ignore runtime state)
 .superpowers/brainstorm/*/state/
-/.claude/
+# Claude Code: ship the project's commands and skills, ignore local state
+/.claude/*
+!/.claude/commands/
+!/.claude/skills/
+/.claude/settings.local.json

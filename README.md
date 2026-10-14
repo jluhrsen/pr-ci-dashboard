@@ -175,17 +175,18 @@ The Containerfile currently:
   restriction into the image;
 - requires secrets and site-specific Vertex configuration at runtime.
 
-For the team configuration, create a private environment file and optional
-GitHub App secret:
+For the team configuration, create a private environment file, load the
+optional GitHub App key as a Podman secret, and mount your Vertex credentials:
 
 ```bash
-printf 'GOOGLE_OAUTH_CLIENT_SECRET=<secret>\nANTHROPIC_VERTEX_PROJECT_ID=<project>\n' > ~/.config/fb.env
+printf 'GOOGLE_OAUTH_CLIENT_SECRET=<secret>\nANTHROPIC_VERTEX_PROJECT_ID=<project>\nGOOGLE_APPLICATION_CREDENTIALS=/secrets/gcp/sa.json\n' > ~/.config/fb.env
 chmod 600 ~/.config/fb.env
 podman secret create fb-github-app-key ~/.config/fb-bot-key.pem
 podman run -d --name flake-buster \
-  -p 127.0.0.1:5000:5000 \
+  -p 127.0.0.1:8181:5000 \
   --env-file ~/.config/fb.env \
   -v fb-data:/data \
+  -v ~/.config/gcloud/application_default_credentials.json:/secrets/gcp/sa.json:ro \
   --secret source=fb-github-app-key,type=mount,target=/secrets/github-app/private-key.pem,uid=1001,gid=0,mode=0400 \
   quay.io/jluhrsen/pr-ci-dashboard:latest
 ```
@@ -195,9 +196,17 @@ required. The Google client secret enables the baked Google login requirement;
 without it, analysis falls back to ambient/mounted credentials if available.
 Never put either secret in the image or repository.
 
+The mounted credentials file is the fallback used when no user is signed in;
+its quota project must match `ANTHROPIC_VERTEX_PROJECT_ID`. Signed-in users get
+transient per-user credentials instead.
+
 Use `127.0.0.1`, not `localhost`, with the shown rootless Podman publish.
 Google's authorized redirect URI must exactly match the browser host and port,
 including `/api/google/oauth/callback`.
+
+[`docs/local-deploy.md`](docs/local-deploy.md) is the full procedure: setting a
+machine up from scratch, where each credential comes from, the redeploy loop,
+and troubleshooting.
 
 ## Kubernetes and OpenShift
 

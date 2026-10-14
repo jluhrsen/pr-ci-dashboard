@@ -5,6 +5,8 @@
 - [`../README.md`](../README.md) — supported quick start, behavior, and
   configuration.
 - [`design.md`](design.md) — current architecture and runtime data flow.
+- [`local-deploy.md`](local-deploy.md) — new-machine bootstrap, credential
+  sources, container run command, and the redeploy loop.
 - [`multi-user-deployment.md`](multi-user-deployment.md) — current OAuth,
   GitHub App, secret, and shared-deployment model.
 
