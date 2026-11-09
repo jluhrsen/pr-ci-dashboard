@@ -195,7 +195,9 @@ required. The Google client secret enables the baked Google login requirement;
 without it, analysis falls back to ambient/mounted credentials if available.
 Never put either secret in the image or repository.
 
-Use `127.0.0.1`, not `localhost`, with the shown rootless Podman publish.
+Browse to `localhost`, not `127.0.0.1`: the registered redirect URI uses
+`localhost`, and Google treats the two hosts as different (`127.0.0.1` fails
+with `redirect_uri_mismatch`).
 Google's authorized redirect URI must exactly match the browser host and port,
 including `/api/google/oauth/callback`.
 
