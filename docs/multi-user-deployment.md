@@ -226,12 +226,22 @@ available to the same Google account after sign-in.
 
 Teammates save their tokens in Chai settings. The status confirms local
 storage. The first analysis checks whether Chai accepts the credential.
-During the browser polling transition, automatic Chai analysis waits for
-the teammate who enabled AI to have the dashboard open. If Chai rejects
-a credential, the monitor displays Needs reconnect until the owner
-replaces the token or a teammate takes over by toggling AI off and on. The server worker
-will remove that dependency in the next stage. Unconfigured development
-instances still use the legacy analyzer during this transition. A Route
+Set `DASHBOARD_SERVER_MONITORS=1` when running the Gunicorn deployment
+to move automatic retests and Chai analysis into the pod. Configure the
+GitHub App installation so it can read the monitored repos and post
+retest comments. Automatic analysis uses the saved token belonging to
+the teammate who enabled the AI switch. If Chai rejects a credential,
+the monitor displays Needs reconnect until the owner replaces the token
+or a teammate takes over by toggling AI off and on. The SQLite PVC
+keeps Chai task IDs and retest cooldowns across a pod restart. An
+uncertain Chai submission is recorded for reconciliation instead of
+submitting it twice. The monitor surfaces task failures and uncertain
+submissions. A successful manual analysis can resolve the failed claim. An
+uncertain retest blocks automatic repeats against the same run. After the
+cooldown, a teammate who has checked the PR comments can retest manually. Use one Gunicorn worker so the scheduler runs once per pod. The Flask
+debug server cannot execute pod monitors.
+Unconfigured development instances still use the legacy analyzer during
+this transition. A Route
 used for this pilot must allow responses to remain open for long-running
 analysis requests, including the wait for the first response byte.
 

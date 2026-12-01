@@ -26,6 +26,7 @@ const monitorAttribution = new Map();
 let monitorRequest = Promise.resolve();
 let monitorRefresh = null;
 let monitorPollTimer;
+const serverMonitors = document.body.dataset.serverMonitors === 'on';
 const failureThresholds = new Map(); // "owner/repo/number" -> int
 const retestLimitJobs = new Map(); // "owner/repo/number/jobName" -> count (stopped at the limit, AI off)
 const jobFailureCounters = new Map(); // "owner/repo/number/jobName" -> count
@@ -213,7 +214,7 @@ async function init() {
     // PR cards, so toggles reflect saved state instead of racing the fetch
     await loadAutoRetestState();
     monitorPollTimer ??= setInterval(pollSharedMonitors, 30000);
-    pollEnabledMonitors();
+    if (!serverMonitors) pollEnabledMonitors();
 
     // Show GitHub / Google connect UI if per-user OAuth is configured server-side
     initGithubConnect();
@@ -534,8 +535,9 @@ function resetJobEvaluationState(prKey) {
 
 function monitorSwitchStatus(label, field, record) {
     const status = switchStatus(label, record[field], record[`${field}_by`]);
-    return field === 'ai_enabled' && record.ai_needs_reconnect
-        ? `${status} · Needs reconnect` : status;
+    const issue = field === 'enabled' ? record.retest_issue
+        : (record.ai_needs_reconnect ? 'Needs reconnect' : record.ai_task_issue);
+    return issue ? `${status} · ${issue}` : status;
 }
 
 function syncMonitorInputs(prKey, {commitThreshold = false} = {}) {
@@ -648,7 +650,7 @@ async function changeMonitorSetting(prKey, field, value, reason) {
     }
     const label = field === 'enabled' ? 'Auto-retest' : 'AI permafail analysis';
     showToast(`${label} ${value ? 'enabled' : 'disabled'} for PR #${prKey.split('/').pop()}`, 'success');
-    if (field === 'enabled' && value) pollMonitor(prKey);
+    if (!serverMonitors && field === 'enabled' && value) pollMonitor(prKey);
 }
 
 function setPermafailJobState(jobKey, status, jobUrls = []) {
@@ -757,7 +759,7 @@ function jumpToMonitoredPR(owner, repo, number) {
 }
 
 async function pollSharedMonitors() {
-    if (await loadAutoRetestState()) pollEnabledMonitors();
+    if (await loadAutoRetestState() && !serverMonitors) pollEnabledMonitors();
 }
 
 function pollEnabledMonitors() {
@@ -2269,6 +2271,7 @@ function createRetestAllButton(owner, repo, number, displayType, jobType, active
 // Permafail Detection
 // ========================================
 async function handleFailedJob(job, consecutiveFailures, owner, repo, pr) {
+    if (serverMonitors) return;
     const prKey = `${owner}/${repo}/${pr}`;
     const jobKey = `${prKey}/${job.name}`;
     const failureThreshold = getFailureThreshold(prKey);

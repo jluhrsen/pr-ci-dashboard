@@ -151,6 +151,20 @@ def init_db(db_path=None):
                 cursor.execute(f"ALTER TABLE auto_retest ADD COLUMN {column} TEXT")
 
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_retests (
+                pr_key TEXT NOT NULL, job TEXT NOT NULL, until REAL NOT NULL,
+                pending INTEGER NOT NULL, run_key TEXT, PRIMARY KEY (pr_key, job)
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_analyses (
+                work_key TEXT PRIMARY KEY, pr_key TEXT NOT NULL, subject TEXT NOT NULL,
+                actor TEXT, enabled_at TEXT NOT NULL, data TEXT NOT NULL,
+                status TEXT NOT NULL, created REAL NOT NULL, task_id TEXT
+            )
+        """)
+
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS chai_tokens (
                 subject TEXT PRIMARY KEY,
                 ciphertext BLOB NOT NULL
@@ -197,21 +211,7 @@ def store_analysis(job_url, pr_number, repo, job_name, signature, permafail_resu
     conn = None
     try:
         conn = sqlite3.connect(path)
-        cursor = conn.cursor()
-
-        cursor.execute("""
-            INSERT OR REPLACE INTO job_analyses
-            (job_url, pr_number, repo, job_name, signature, analyzed_at, permafail_result, override)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-        """, (
-            job_url,
-            pr_number,
-            repo,
-            job_name,
-            json.dumps(signature),
-            datetime.now(UTC).isoformat(),
-            json.dumps(permafail_result)
-        ))
+        _insert_analysis(conn, job_url, pr_number, repo, job_name, signature, permafail_result)
 
         conn.commit()
     except sqlite3.Error as e:
@@ -219,6 +219,22 @@ def store_analysis(job_url, pr_number, repo, job_name, signature, permafail_resu
     finally:
         if conn:
             conn.close()
+
+
+def _insert_analysis(conn, job_url, pr_number, repo, job_name, signature, permafail_result):
+    conn.execute("""
+        INSERT OR REPLACE INTO job_analyses
+        (job_url, pr_number, repo, job_name, signature, analyzed_at, permafail_result, override)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+    """, (
+        job_url,
+        pr_number,
+        repo,
+        job_name,
+        json.dumps(signature),
+        datetime.now(UTC).isoformat(),
+        json.dumps(permafail_result)
+    ))
 
 
 def get_permafail_status(job_urls, db_path=None):

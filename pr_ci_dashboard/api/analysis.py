@@ -1,6 +1,7 @@
 # api/analysis.py
 import json
 import re
+import os
 from flask import Blueprint, request, jsonify, current_app, Response
 from ..utils.db import store_analysis, get_permafail_status, get_pr_permafail_status, set_override, delete_cached_analyses, normalize_permafail_result, record_audit
 from ..utils.ai_analyzer import analyze_permafail, analyze_permafail_streaming
@@ -71,6 +72,9 @@ def _validate_analyze_request(data):
     if "head_sha" in data and (not isinstance(data["head_sha"], str)
                                or not re.fullmatch(r"[0-9a-f]{40}", data["head_sha"])):
         return None, (jsonify({"error": "Invalid head SHA"}), 400)
+
+    if data.get("automatic") and os.getenv("DASHBOARD_SERVER_MONITORS", "").lower() in ("1", "true", "yes", "on"):
+        return None, (jsonify(error="Automatic Chai analysis runs on the server"), 409)
 
     return pr_number, None
 

@@ -1,6 +1,7 @@
 """Flask server for PR CI Dashboard."""
 import sys
 import os
+import re
 import time
 import secrets as py_secrets
 import argparse
@@ -26,15 +27,14 @@ from .utils import rate_limit
 # Rate limit per session: (max events, window seconds). Retests post GitHub
 # comments. The analyze limit lives in api/analysis.py with its endpoints.
 RETEST_RATE = (10, 60)
-# Per-job cooldown: 1 retest per job per PR within 5 minutes, across all
-# sessions.  Prevents spam when multiple browsers poll the same PR.
-JOB_RETEST_COOLDOWN = (1, 300)
 from .api.search import search_prs
 from .api.jobs import get_pr_jobs
 from .api.retest import retest_jobs
 from .utils.job_executor import get_pr_state
 from .api.analysis import analysis_bp
+from .utils.monitor_work import MonitorWork
 from .api.chai_settings import chai_bp, public_monitor_record
+from .monitor_worker import MonitorWorker, enabled as server_monitors_enabled
 
 app = Flask(__name__)
 
@@ -164,7 +164,7 @@ CONFIG = {
 @app.route('/')
 def index():
     """Serve main dashboard page."""
-    return render_template('index.html')
+    return render_template('index.html', server_monitors=server_monitors_enabled())
 
 
 @app.route('/healthz')
@@ -258,7 +258,11 @@ def api_pr_jobs(owner, repo, pr_number):
 @app.route('/api/retest', methods=['POST'])
 def api_retest():
     """Post retest comment to PR."""
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='Invalid JSON'), 400
+    if server_monitors_enabled() and data.get('auto'):
+        return jsonify(error='Automatic retests run on the server'), 409
 
     owner = data.get('owner')
     repo = data.get('repo')
@@ -289,59 +293,59 @@ def api_retest():
     if gate:
         return gate
 
-    # Block retesting merged/closed PRs
-    pr_state = get_pr_state(f"{owner}/{repo}", pr,
-                            token=_effective_github_token())
-    state_val = pr_state.get("state", "UNKNOWN")
-    if state_val == "UNKNOWN":
-        return jsonify({"error": "Could not verify PR state; retest blocked"}), 502
-    if state_val != "OPEN":
-        return jsonify({"error": f"PR is {state_val.lower()}; retest blocked"}), 409
-
-    # Per-job cooldown: deduplicate across all browser sessions so
-    # multiple tabs/refreshes cannot spam the same job
-    cooled = [j for j in jobs
-              if not rate_limit.allow(f'job:{owner}/{repo}#{pr}/{j}',
-                                     *JOB_RETEST_COOLDOWN)]
-    if cooled:
-        jobs = [j for j in jobs if j not in cooled]
-        if not jobs:
-            return jsonify({"error": "All requested jobs were retested "
-                            "recently; try again in a few minutes"}), 429
-
-    # Post as the connected GitHub user when available; else as the bot
-    # (App key mounted); else ambient GH_TOKEN (Phase 1 behavior)
     github = get_session_github()
     token = github['token'] if github else github_app.get_bot_token()
+    result, status = dispatch_retest(
+        owner, repo, pr, jobs, job_type,
+        token=token, actor=current_actor(), db_path=app.config.get('DB_PATH') or DB_PATH,
+        user_token=bool(github), auto=bool(data.get('auto')),
+    )
+    return jsonify(result), status
 
-    # Attribute the human in the comment when the posting identity isn't
-    # them (bot / shared token); a user posting as themselves needs no line
-    requested_by = None if github else current_actor()
-    auto = bool(data.get('auto'))
+
+def dispatch_retest(owner, repo, pr, jobs, job_type, *, token, actor, db_path,
+                    user_token=False, auto=False, expected_head=None, run_keys=None,
+                    expected_settings=None):
+    """Shared PR guard, durable cooldown, dispatch and audit for both callers."""
+    if job_type not in ("e2e", "payload"):
+        return {"error": "Invalid job type"}, 400
+    pr_state = get_pr_state(f"{owner}/{repo}", pr, token=token)
+    state = pr_state.get("state", "UNKNOWN")
+    if state == "UNKNOWN":
+        return {"error": "Could not verify PR state; retest blocked"}, 502
+    if state != "OPEN":
+        return {"error": f"PR is {state.lower()}; retest blocked"}, 409
+    if expected_head and pr_state.get("head_sha") != expected_head:
+        return {"error": "PR head changed; retest blocked"}, 409
+
+    pr_key = f"{owner}/{repo}/{pr}"
+    work = MonitorWork(db_path)
+    jobs = work.reserve_retests(pr_key, jobs, run_keys=run_keys, expected_settings=expected_settings)
+    if not jobs:
+        return {"error": "All requested jobs were retested recently or are awaiting reconciliation"}, 429
 
     result = retest_jobs(owner, repo, pr, jobs, job_type, token=token,
-                         requested_by=requested_by, auto=auto)
-
-    # A connected user's OAuth token can be blocked by org policy (OAuth App
-    # access restrictions) even though the bot's installation token works.
-    # Honor the user's intent: retry as the bot rather than failing.
+                         requested_by=None if user_token else actor, auto=auto)
     used_bot_fallback = False
-    if (not result.get('success')
-            and 'OAuth App access restrictions' in str(result.get('error', ''))
-            and github is not None):
+    if (not result.get('success') and user_token
+            and 'OAuth App access restrictions' in str(result.get('error', ''))):
         bot_token = github_app.get_bot_token()
         if bot_token:
-            # The bot posts on the user's behalf now - attribute them
             result = retest_jobs(owner, repo, pr, jobs, job_type, token=bot_token,
-                                 requested_by=current_actor(), auto=auto)
+                                 requested_by=actor, auto=auto)
             used_bot_fallback = True
 
+    confirmed = bool(result.get("success"))
+    error = str(result.get("error", ""))
+    rejected = bool(run_keys and not confirmed and (
+        error == "auth_failed" or re.search(r"\bHTTP (400|401|403|404|422|429)\b", error)
+    ))
+    work.finish_retests(pr_key, jobs, confirmed=confirmed, rejected=rejected)
     outcome = 'success' if result.get('success') else f"error: {result.get('error')}"
     if used_bot_fallback and result.get('success'):
         outcome = 'success (as bot; user token org-blocked)'
-    record_audit(current_actor(), 'retest', f"{owner}/{repo}#{pr} {jobs}",
-                 outcome, db_path=app.config.get('DB_PATH'))
-    return jsonify(result)
+    record_audit(actor, 'retest', f"{owner}/{repo}#{pr} {jobs}", outcome, db_path=db_path)
+    return result, 200
 
 
 @app.route('/api/audit')
@@ -538,6 +542,12 @@ def api_auto_retest_get():
     try:
         state = get_auto_retest_state(db_path=app.config.get('DB_PATH'), include_subjects=True)
         subject = (get_session_google() or {}).get('sub')
+        if server_monitors_enabled():
+            work = MonitorWork(app.config.get("DB_PATH") or DB_PATH)
+            issues, pending_retests = work.analysis_issues(), work.retest_issues()
+            for key, record in state.items():
+                record["ai_task_issue"] = issues.get(key)
+                record["retest_issue"] = "Check PR comments" if key in pending_retests else None
         return jsonify({key: public_monitor_record(record, subject) for key, record in state.items()})
     except Exception as e:
         return jsonify({"error": f"Internal server error: {str(e)}"}), 500
@@ -734,17 +744,28 @@ def run_gunicorn(flask_app, port):
     """
     from gunicorn.app.base import BaseApplication
 
+    monitor = MonitorWorker(flask_app.config.get("DB_PATH") or DB_PATH, dispatch_retest)
+
+    def start_monitor(_worker):
+        if server_monitors_enabled():
+            monitor.start()
+
+    def stop_monitor(_server, _worker):
+        monitor.stop()
+
     class DashboardApplication(BaseApplication):
         def load_config(self):
             self.cfg.set('bind', f'0.0.0.0:{port}')
             self.cfg.set('workers', 1)
             self.cfg.set('worker_class', 'gthread')
             self.cfg.set('threads', 16)
+            self.cfg.set('post_worker_init', start_monitor)
+            self.cfg.set('worker_exit', stop_monitor)
             # /api/jobs/status sends job-URL lists in the query string,
             # easily >8KB; gunicorn's 4094-byte default rejected them
             # (Werkzeug had no such limit). 0 = unlimited.
             self.cfg.set('limit_request_line', 0)
-            # SSE analyze streams legitimately run up to 5 minutes
+            # Allow long-running analysis streams on the threaded worker
             self.cfg.set('timeout', 600)
             self.cfg.set('accesslog', '-')
 
