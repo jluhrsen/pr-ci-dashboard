@@ -22,11 +22,17 @@ const permafailJobs = new Map(); // jobKey -> {permafail: bool, reason: str, ove
 // Auto-retest state tracking
 const autoRetestEnabled = new Map(); // "owner/repo/number" -> boolean
 const aiAnalysisEnabled = new Map(); // "owner/repo/number" -> boolean (AI permafail analysis at the limit)
+const monitorAttribution = new Map();
+let monitorRequest = Promise.resolve();
+let monitorRefresh = null;
+let monitorPollTimer;
 const failureThresholds = new Map(); // "owner/repo/number" -> int
 const retestLimitJobs = new Map(); // "owner/repo/number/jobName" -> count (stopped at the limit, AI off)
 const jobFailureCounters = new Map(); // "owner/repo/number/jobName" -> count
 const jobStateCache = new Map(); // "owner/repo/number/jobName" -> 'success'|'failure'|'pending'
-const pollingIntervals = new Map(); // "owner/repo/number" -> intervalId
+const retestPolls = new Set();
+const pendingMonitorWrites = new Map();
+const MONITOR_REQUEST_TIMEOUT = 10000;
 const autoRetestCooldown = new Map(); // "owner/repo/number/jobName" -> timestamp of last retest
 
 // Context menu tracking
@@ -206,6 +212,8 @@ async function init() {
     // Load auto-retest state from the server before the first search renders
     // PR cards, so toggles reflect saved state instead of racing the fetch
     await loadAutoRetestState();
+    monitorPollTimer ??= setInterval(pollSharedMonitors, 30000);
+    pollEnabledMonitors();
 
     // Show GitHub / Google connect UI if per-user OAuth is configured server-side
     initGithubConnect();
@@ -266,56 +274,19 @@ async function init() {
         }
     });
 
-    // Auto-retest toggle event delegation
-    document.addEventListener('change', (e) => {
-        if (e.target.classList.contains('auto-retest-toggle')) {
-            const prKey = e.target.dataset.prKey;
-            const enabled = e.target.checked;
-            autoRetestEnabled.set(prKey, enabled);
-            if (enabled) {
-                // Re-arming after the limit stopped retests clears the stop marks
-                clearRetestLimitState(prKey);
-                resetJobEvaluationState(prKey);
-            }
-            saveAutoRetestState(prKey, enabled ? null : 'manual (toggle)');
-
-            if (enabled) {
-                startPollingForPR(prKey);
-                showToast(`Auto-retest enabled for PR ${prKey.split('/').pop()}`, 'success');
-            } else {
-                stopPollingForPR(prKey);
-                showToast(`Auto-retest disabled for PR ${prKey.split('/').pop()}`, 'info');
-            }
-        }
-
-        if (e.target.classList.contains('ai-analysis-toggle')) {
-            const prKey = e.target.dataset.prKey;
-            const enabled = e.target.checked;
-            aiAnalysisEnabled.set(prKey, enabled);
-            // Jobs parked at the limit get another chance under the new setting
-            clearRetestLimitState(prKey);
-            resetJobEvaluationState(prKey);
-            saveAutoRetestState(prKey, null, {ai_enabled: enabled});
-
-            const threshold = getFailureThreshold(prKey);
-            showToast(
-                enabled
-                    ? `🤖 AI permafail analysis enabled at ${threshold} failures for PR ${prKey.split('/').pop()}`
-                    : `AI permafail analysis disabled for PR ${prKey.split('/').pop()} — retesting stops at ${threshold} failures`,
-                'info'
-            );
-        }
-
-        if (e.target.classList.contains('failure-threshold-input')) {
-            const prKey = e.target.dataset.prKey;
-            const threshold = normalizeFailureThreshold(e.target.value);
-            e.target.value = threshold;
-            failureThresholds.set(prKey, threshold);
-            clearRetestLimitState(prKey);
-            resetJobEvaluationState(prKey);
-            saveAutoRetestState(prKey, null, {failure_threshold: threshold});
-
-            showToast(`Retest limit set to ${threshold} consecutive failures for PR ${prKey.split('/').pop()}`, 'info');
+    // Send only the setting the teammate actually changed.
+    document.addEventListener('change', async (e) => {
+        const input = e.target;
+        const prKey = input.dataset?.prKey;
+        if (!prKey) return;
+        if (input.classList.contains('auto-retest-toggle')) {
+            await changeMonitorSetting(prKey, 'enabled', input.checked, 'manual (toggle)');
+        } else if (input.classList.contains('ai-analysis-toggle')) {
+            await changeMonitorSetting(prKey, 'ai_enabled', input.checked);
+        } else if (input.classList.contains('failure-threshold-input')) {
+            const threshold = normalizeFailureThreshold(input.value);
+            input.value = threshold;
+            await changeMonitorSetting(prKey, 'failure_threshold', threshold);
         }
     });
 }
@@ -560,95 +531,117 @@ function resetJobEvaluationState(prKey) {
     }
 }
 
-async function loadAutoRetestState() {
-    try {
-        // One-time migration: push any legacy browser-local state to the server.
-        // The browser copy is only removed after every entry migrates, so a
-        // failed/partial migration retries on the next page load.
-        let legacyEntries = null;
-        const legacy = localStorage.getItem('autoRetestEnabled');
-        if (legacy) {
-            legacyEntries = JSON.parse(legacy);
-            let allMigrated = true;
-            for (const [key, val] of Object.entries(legacyEntries)) {
-                try {
-                    const resp = await fetch('/api/auto-retest', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({pr_key: key, enabled: val === true})
-                    });
-                    const body = await resp.json();
-                    if (!resp.ok || body.error) {
-                        allMigrated = false;
-                        console.error(`Failed to migrate auto-retest state for ${key}:`, body.error || resp.status);
-                    }
-                } catch (e) {
-                    allMigrated = false;
-                    console.error(`Failed to migrate auto-retest state for ${key}:`, e);
-                }
-            }
-            if (allMigrated) {
-                localStorage.removeItem('autoRetestEnabled');
-                console.log(`Migrated auto-retest state for ${Object.keys(legacyEntries).length} PR(s) to server`);
-                legacyEntries = null;
-            } else {
-                showToast('Some auto-retest state could not be saved to the server; keeping browser copy to retry', 'error');
-            }
+function syncMonitorInputs(prKey, {commitThreshold = false} = {}) {
+    const record = monitorAttribution.get(prKey) || {};
+    const inputs = document.querySelectorAll('.auto-retest-control input[data-pr-key]');
+    for (const input of inputs) {
+        if (input.dataset.prKey !== prKey) continue;
+        if (input.classList.contains('auto-retest-toggle')) {
+            input.checked = record.enabled === true;
+            input.parentElement.querySelector("span").textContent = switchStatus('Auto-retest', input.checked, record.enabled_by);
+        } else if (input.classList.contains('ai-analysis-toggle')) {
+            input.checked = record.ai_enabled === true;
+            input.parentElement.querySelector("span").textContent = switchStatus('AI permafail', input.checked, record.ai_enabled_by);
+        } else if (commitThreshold || input !== document.activeElement) {
+            input.value = getFailureThreshold(prKey);
         }
-
-        // Auto-retest state lives server-side so it follows the deployment,
-        // not the browser
-        const response = await fetch('/api/auto-retest');
-        const state = await response.json();
-        if (!response.ok || state.error) {
-            throw new Error(state.error || `HTTP ${response.status}`);
-        }
-        // Unmigrated legacy entries still apply for this page load; server
-        // state wins for any key present in both
-        const merged = Object.assign({}, legacyEntries || {}, state);
-        Object.entries(merged).forEach(([key, val]) => {
-            // Legacy browser entries are plain booleans; server records are objects
-            const record = typeof val === 'boolean' ? {enabled: val} : (val || {});
-            autoRetestEnabled.set(key, record.enabled === true);
-            aiAnalysisEnabled.set(key, record.ai_enabled === true);
-            failureThresholds.set(key, normalizeFailureThreshold(record.failure_threshold));
-            // Start polling for all enabled PRs immediately on page load
-            // (startPollingForPR is a no-op for already-polling PRs)
-            if (record.enabled === true) {
-                startPollingForPR(key);
-            }
-        });
-        console.log(`Loaded auto-retest state for ${Object.keys(merged).length} PR(s)`);
-    } catch (error) {
-        console.error('Failed to load auto-retest state:', error);
     }
 }
 
-async function saveAutoRetestState(prKey, reason = null, config = {}) {
-    /**
-     * Persist auto-retest state. `config` carries explicit AI switch or
-     * failure-threshold changes; omitted fields keep their stored values.
-     */
-    try {
-        const enabled = autoRetestEnabled.get(prKey) === true;
-        const body = {pr_key: prKey, enabled, ...config};
-        if (!enabled && reason) {
-            body.reason = reason;
-        }
-        const response = await fetch('/api/auto-retest', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(body)
-        });
-        const result = await response.json();
-        if (result.error) {
-            throw new Error(result.error);
-        }
-        updateAutoRetestMonitor();
-    } catch (error) {
-        console.error('Failed to save auto-retest state:', error);
-        showToast(`Failed to save auto-retest state: ${error.message}`, 'error');
+function applyMonitorRecord(prKey, record) {
+    const previous = monitorAttribution.get(prKey) || {failure_threshold: DEFAULT_FAILURE_THRESHOLD};
+    const changed = Object.keys(record).some(key => previous[key] !== record[key]);
+    if (shouldResetRetestLimits(previous, record)) {
+        clearRetestLimitState(prKey);
+        resetJobEvaluationState(prKey);
     }
+    const enabled = record.enabled === true;
+    const aiEnabled = record.ai_enabled === true;
+    const threshold = normalizeFailureThreshold(record.failure_threshold);
+    autoRetestEnabled.set(prKey, enabled);
+    aiAnalysisEnabled.set(prKey, aiEnabled);
+    failureThresholds.set(prKey, threshold);
+    monitorAttribution.set(prKey, record);
+    if (changed) syncMonitorInputs(prKey);
+    return changed;
+}
+
+function recoverMonitorQueue(error) {
+    console.error("Monitor settings update failed:", error);
+    return false;
+}
+
+function loadAutoRetestState() {
+    // Serialize settings reads and writes so an older GET cannot undo a POST response.
+    if (monitorRefresh) return monitorRefresh;
+    monitorRefresh = monitorRequest = monitorRequest.then(async () => {
+        try {
+            const response = await fetch('/api/auto-retest', {
+                cache: 'no-store', signal: AbortSignal.timeout(MONITOR_REQUEST_TIMEOUT),
+            });
+            const state = await response.json();
+            if (!response.ok) throw new Error(state.error || `HTTP ${response.status}`);
+            let changed = false;
+            for (const [prKey, record] of Object.entries(state)) {
+                if (!pendingMonitorWrites.has(prKey)) {
+                    changed = applyMonitorRecord(prKey, record) || changed;
+                }
+            }
+            if (changed) updateAutoRetestMonitor();
+        } catch (error) {
+            console.error('Failed to load auto-retest state:', error);
+            return false;
+        } finally {
+            monitorRefresh = null;
+        }
+        return true;
+    }).catch(recoverMonitorQueue);
+    return monitorRefresh;
+}
+
+function saveAutoRetestState(prKey, fields, reason) {
+    const syncOptions = {commitThreshold: Object.hasOwn(fields, 'failure_threshold')};
+    pendingMonitorWrites.set(prKey, (pendingMonitorWrites.get(prKey) || 0) + 1);
+    monitorRequest = monitorRequest.then(async () => {
+        try {
+            const response = await fetch('/api/auto-retest', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(monitorPatch(prKey, fields, reason)),
+                signal: AbortSignal.timeout(MONITOR_REQUEST_TIMEOUT),
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+            applyMonitorRecord(prKey, result.state);
+            syncMonitorInputs(prKey, syncOptions);
+            updateAutoRetestMonitor();
+            return true;
+        } catch (error) {
+            syncMonitorInputs(prKey, syncOptions);
+            updateAutoRetestMonitor();
+            showToast(`Failed to save monitor settings: ${error.message}`, 'error');
+            return false;
+        } finally {
+            const remaining = pendingMonitorWrites.get(prKey) - 1;
+            if (remaining) {
+                pendingMonitorWrites.set(prKey, remaining);
+            } else {
+                pendingMonitorWrites.delete(prKey);
+            }
+        }
+    }).catch(recoverMonitorQueue);
+    return monitorRequest;
+}
+
+async function changeMonitorSetting(prKey, field, value, reason) {
+    if (!await saveAutoRetestState(prKey, {[field]: value}, reason)) return;
+    if (field === 'failure_threshold') {
+        showToast(`Retest limit set to ${value} consecutive failures`, 'success');
+        return;
+    }
+    const label = field === 'enabled' ? 'Auto-retest' : 'AI permafail analysis';
+    showToast(`${label} ${value ? 'enabled' : 'disabled'} for PR #${prKey.split('/').pop()}`, 'success');
+    if (field === 'enabled' && value) pollMonitor(prKey);
 }
 
 function setPermafailJobState(jobKey, status, jobUrls = []) {
@@ -701,9 +694,8 @@ async function loadPRPermafails(owner, repo, number) {
 function updateAutoRetestMonitor() {
     if (!DOM.monitoredPrsList) return;
 
-    const monitoredPRs = Array.from(autoRetestEnabled.entries())
-        .filter(([key, enabled]) => enabled)
-        .map(([key]) => key);
+    const monitoredPRs = Array.from(monitorAttribution.entries())
+        .filter(([, record]) => record.enabled || record.ai_enabled);
 
     if (monitoredPRs.length === 0) {
         DOM.monitoredPrsList.innerHTML = '<div class="no-monitored-prs">No PRs monitored</div>';
@@ -711,7 +703,7 @@ function updateAutoRetestMonitor() {
     }
 
     DOM.monitoredPrsList.innerHTML = '';
-    monitoredPRs.forEach(prKey => {
+    monitoredPRs.forEach(([prKey, record]) => {
         const [owner, repo, number] = prKey.split('/');
         const item = createElement('div', 'monitored-pr-item');
 
@@ -725,16 +717,23 @@ function updateAutoRetestMonitor() {
             jumpToMonitoredPR(owner, repo, number);
         };
 
-        const disableBtn = createElement('button', 'monitored-pr-disable', 'Disable');
-        disableBtn.onclick = (e) => {
-            e.stopPropagation();
-            disableMonitoredPR(prKey);
-        };
+        const settings = createElement('div', 'monitored-pr-settings');
+        for (const [field, label] of [['enabled', 'Auto-retest'], ['ai_enabled', 'AI permafail']]) {
+            const toggleLabel = createElement('label', 'monitored-pr-setting');
+            const toggle = createElement('input');
+            toggle.type = 'checkbox';
+            toggle.checked = record[field];
+            toggle.onchange = () => changeMonitorSetting(prKey, field, toggle.checked, 'manual (monitor panel)');
+            toggleLabel.append(
+                toggle,
+                document.createTextNode(switchStatus(label, record[field], record[`${field}_by`])),
+            );
+            settings.appendChild(toggleLabel);
+        }
 
         actions.appendChild(jumpBtn);
-        actions.appendChild(disableBtn);
-
         item.appendChild(info);
+        item.appendChild(settings);
         item.appendChild(actions);
 
         DOM.monitoredPrsList.appendChild(item);
@@ -750,44 +749,23 @@ function jumpToMonitoredPR(owner, repo, number) {
     executeSearch(query);
 }
 
-function disableMonitoredPR(prKey, reason = 'manual (monitor panel)') {
-    autoRetestEnabled.set(prKey, false);
-    saveAutoRetestState(prKey, reason);
-    stopPollingForPR(prKey);
-
-    // Update toggle in UI if PR is visible
-    const toggleElement = document.querySelector(`.auto-retest-toggle[data-pr-key="${prKey}"]`);
-    if (toggleElement) {
-        toggleElement.checked = false;
-    }
-
-    const [owner, repo, number] = prKey.split('/');
-    showToast(`Auto-retest disabled for ${owner}/${repo}#${number}`, 'info');
+async function pollSharedMonitors() {
+    if (await loadAutoRetestState()) pollEnabledMonitors();
 }
 
-function startPollingForPR(prKey) {
-    // Don't start if already polling
-    if (pollingIntervals.has(prKey)) {
-        return;
+function pollEnabledMonitors() {
+    for (const [prKey, enabled] of autoRetestEnabled) {
+        if (enabled) pollMonitor(prKey);
     }
-
-    console.log(`Starting auto-retest polling for ${prKey}`);
-
-    // Poll immediately, then every 30 seconds
-    checkJobStatesForAutoRetest(prKey);
-    const intervalId = setInterval(() => {
-        checkJobStatesForAutoRetest(prKey);
-    }, 30000);
-
-    pollingIntervals.set(prKey, intervalId);
 }
 
-function stopPollingForPR(prKey) {
-    const intervalId = pollingIntervals.get(prKey);
-    if (intervalId) {
-        clearInterval(intervalId);
-        pollingIntervals.delete(prKey);
-        console.log(`Stopped auto-retest polling for ${prKey}`);
+async function pollMonitor(prKey) {
+    if (retestPolls.has(prKey) || pendingMonitorWrites.has(prKey) || !autoRetestEnabled.get(prKey)) return;
+    retestPolls.add(prKey);
+    try {
+        await checkJobStatesForAutoRetest(prKey);
+    } finally {
+        retestPolls.delete(prKey);
     }
 }
 
@@ -814,12 +792,11 @@ async function checkJobStatesForAutoRetest(prKey) {
         }
 
         const data = await response.json();
+        if (!autoRetestEnabled.get(prKey) || pendingMonitorWrites.has(prKey)) return;
 
         const prState = data.pr?.state;
         if (prState === 'CLOSED' || prState === 'MERGED') {
-            autoRetestEnabled.set(prKey, false);
-            saveAutoRetestState(prKey, `PR is ${prState.toLowerCase()}`);
-            stopPollingForPR(prKey);
+            if (!await saveAutoRetestState(prKey, {enabled: false}, `PR is ${prState.toLowerCase()}`)) return;
 
             const toggleElement = document.querySelector(`.auto-retest-toggle[data-pr-key="${prKey}"]`);
             if (toggleElement) {
@@ -1103,16 +1080,14 @@ async function checkIfAllFailingJobsBlocked(prKey) {
     }
 }
 
-function disableAutoRetestForPR(prKey, reason, toastMessage, lockToggle = false) {
+async function disableAutoRetestForPR(prKey, reason, toastMessage, lockToggle = false) {
     /**
      * Turn auto-retest off for a PR after every failing job stopped being
      * retestable, and reflect that in the card's toggle. `lockToggle` also
      * disables the checkbox (permafails cannot be retested away; a raised
      * failure limit can, so the limit path leaves the toggle usable).
      */
-    autoRetestEnabled.set(prKey, false);
-    saveAutoRetestState(prKey, reason);
-    stopPollingForPR(prKey);
+    if (!await saveAutoRetestState(prKey, {enabled: false}, reason)) return;
 
     const toggleElement = document.querySelector(`.auto-retest-toggle[data-pr-key="${prKey}"]`);
     if (toggleElement) {
@@ -1156,7 +1131,7 @@ async function stopRetestingAtFailureLimit(prKey, jobsAtLimit, failureThreshold)
     }
 
     if (await checkIfAllFailingJobsBlocked(prKey)) {
-        disableAutoRetestForPR(
+        await disableAutoRetestForPR(
             prKey,
             `retest limit (${failureThreshold} consecutive failures) reached, AI analysis off`,
             `⚠️ Retest limit reached on all failing jobs - auto-retest disabled for PR #${number}`
@@ -1205,7 +1180,7 @@ async function processPermafailChecks(owner, repo, number, prKey, jobsToCheck, r
     const allFailingJobsBlocked = await checkIfAllFailingJobsBlocked(prKey);
 
     if (allFailingJobsBlocked) {
-        disableAutoRetestForPR(
+        await disableAutoRetestForPR(
             prKey,
             'all failing jobs are permafails',
             `⚠️ All failing jobs are permafails - auto-retest disabled for PR #${number}`,
@@ -1989,7 +1964,8 @@ function createPRCard(pr) {
     toggleCheckbox.checked = autoRetestEnabled.get(prKey) || false;
 
     toggleLabel.appendChild(toggleCheckbox);
-    toggleLabel.appendChild(document.createTextNode(' 🔄 Auto-retest on failure'));
+    const monitor = monitorAttribution.get(prKey) || {};
+    toggleLabel.appendChild(createElement('span', '', switchStatus('Auto-retest', toggleCheckbox.checked, monitor.enabled_by)));
     autoRetestControl.appendChild(toggleLabel);
 
     // Failure limit: retesting stops once a job hits this many failures in a row
@@ -2017,13 +1993,8 @@ function createPRCard(pr) {
         + 'when the failure is not a permafail, and stops when it is. '
         + 'Off means retesting just stops at the limit.';
     aiLabel.appendChild(aiCheckbox);
-    aiLabel.appendChild(document.createTextNode(' 🤖 AI permafail analysis at the limit'));
+    aiLabel.appendChild(createElement('span', '', switchStatus('AI permafail', aiCheckbox.checked, monitor.ai_enabled_by)));
     autoRetestControl.appendChild(aiLabel);
-
-    // Start polling if toggle is already enabled
-    if (toggleCheckbox.checked) {
-        startPollingForPR(prKey);
-    }
 
     // Job sections container
     const jobSectionsContainer = createElement('div', 'job-sections-container');

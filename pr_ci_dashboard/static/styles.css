@@ -605,18 +605,16 @@ h1 {
     background: var(--primary-dark);
 }
 
-.monitored-pr-disable {
-    font-size: 0.6rem;
-    padding: 0.15rem 0.3rem;
-    background: #dc3545;
-    color: white;
-    border: none;
-    border-radius: 2px;
-    cursor: pointer;
+.monitored-pr-settings {
+    display: grid;
+    gap: 0.2rem;
 }
 
-.monitored-pr-disable:hover {
-    background: #c82333;
+.monitored-pr-setting {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    overflow-wrap: anywhere;
 }
 
 /* Generic visibility toggle used by JS (github connect, load-more, etc.) */

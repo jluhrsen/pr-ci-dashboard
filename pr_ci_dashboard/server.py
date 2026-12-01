@@ -531,9 +531,7 @@ def api_google_oauth_disconnect():
 
 @app.route('/api/auto-retest', methods=['GET'])
 def api_auto_retest_get():
-    """Get auto-retest config for all PRs:
-    {"owner/repo/number": {"enabled": bool, "ai_enabled": bool, "failure_threshold": int}, ...}
-    """
+    """Return shared monitor settings and attribution for all PRs."""
     try:
         state = get_auto_retest_state(db_path=app.config.get('DB_PATH'))
         return jsonify(state)
@@ -543,32 +541,25 @@ def api_auto_retest_get():
 
 @app.route('/api/auto-retest', methods=['POST'])
 def api_auto_retest_set():
-    """Set auto-retest config for a PR.
-
-    Request: {"pr_key": "owner/repo/number", "enabled": bool,
-              "ai_enabled": bool (optional), "failure_threshold": int (optional),
-              "reason": str (optional)}
-    Omitted ai_enabled/failure_threshold keep their stored values.
-    When enabled is false, reason is recorded in the audit log.
-    """
+    """Patch one or more shared monitor settings for a PR."""
     data = request.get_json(silent=True)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return jsonify({"error": "Invalid JSON"}), 400
 
     pr_key = data.get('pr_key')
-    enabled = data.get('enabled')
-
-    if not isinstance(pr_key, str) or not isinstance(enabled, bool):
-        return jsonify({"error": "pr_key (string) and enabled (bool) required"}), 400
+    if not isinstance(pr_key, str):
+        return jsonify({"error": "pr_key (string) required"}), 400
+    if not {"enabled", "ai_enabled", "failure_threshold"}.intersection(data):
+        return jsonify({"error": "At least one monitor setting is required"}), 400
 
     # pr_key must be "owner/repo/number" with a numeric PR number
     parts = pr_key.split('/')
     if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].isdigit():
         return jsonify({"error": "pr_key must be owner/repo/number"}), 400
 
-    ai_enabled = data.get('ai_enabled')
-    if ai_enabled is not None and not isinstance(ai_enabled, bool):
-        return jsonify({"error": "ai_enabled must be a bool"}), 400
+    for field in ("enabled", "ai_enabled"):
+        if field in data and not isinstance(data[field], bool):
+            return jsonify({"error": f"{field} must be a bool"}), 400
 
     failure_threshold = data.get('failure_threshold')
     if 'failure_threshold' in data:
@@ -579,39 +570,17 @@ def api_auto_retest_set():
                          f"{MIN_FAILURE_THRESHOLD} and {MAX_FAILURE_THRESHOLD}"
             }), 400
 
+    reason = data.get('reason')
     try:
-        set_auto_retest_state(pr_key, enabled, ai_enabled=ai_enabled,
-                              failure_threshold=failure_threshold,
-                              db_path=app.config.get('DB_PATH'))
-        if ai_enabled is not None or failure_threshold is not None:
-            changes = []
-            if ai_enabled is not None:
-                changes.append(f"ai_enabled={ai_enabled}")
-            if failure_threshold is not None:
-                changes.append(f"failure_threshold={failure_threshold}")
-            record_audit(
-                current_actor(),
-                'auto-retest-config',
-                pr_key,
-                '; '.join(changes),
-                db_path=app.config.get('DB_PATH'),
-            )
-        # A config-only change carries the PR's current (possibly off) enabled
-        # value; it is not a disable action, so it gets no disable entry
-        is_config_change = ai_enabled is not None or failure_threshold is not None
-        if not enabled and not is_config_change:
-            reason = data.get('reason')
-            audit_result = reason.strip() if isinstance(reason, str) and reason.strip() else 'no reason given'
-            record_audit(
-                current_actor(),
-                'auto-retest-disable',
-                pr_key,
-                audit_result,
-                db_path=app.config.get('DB_PATH'),
-            )
-        return jsonify({"success": True})
-    except Exception as e:
-        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+        state = set_auto_retest_state(
+            pr_key, data.get('enabled'), ai_enabled=data.get('ai_enabled'),
+            failure_threshold=failure_threshold, db_path=app.config.get('DB_PATH'),
+            actor=current_actor(), reason=reason.strip() if isinstance(reason, str) else None,
+        )
+        return jsonify({"success": True, "state": state})
+    except RuntimeError:
+        app.logger.exception("Failed to save monitor settings")
+        return jsonify({"error": "Could not save monitor settings"}), 500
 
 
 def parse_cli_args(args=None):

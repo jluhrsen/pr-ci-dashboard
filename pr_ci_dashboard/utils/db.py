@@ -146,6 +146,10 @@ def init_db(db_path=None):
             cursor.execute("ALTER TABLE auto_retest ADD COLUMN failure_threshold "
                            f"INTEGER NOT NULL DEFAULT {DEFAULT_FAILURE_THRESHOLD}")
 
+        for column in ("enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at"):
+            if column not in existing_columns:
+                cursor.execute(f"ALTER TABLE auto_retest ADD COLUMN {column} TEXT")
+
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -422,84 +426,101 @@ def delete_cached_analyses(job_urls, db_path=None):
             conn.close()
 
 
+_MONITOR_FIELDS = (
+    "enabled", "ai_enabled", "failure_threshold",
+    "enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at",
+)
+_MONITOR_DEFAULTS = dict.fromkeys(_MONITOR_FIELDS)
+_MONITOR_DEFAULTS.update(enabled=False, ai_enabled=False, failure_threshold=DEFAULT_FAILURE_THRESHOLD)
+_MONITOR_SELECT = f"SELECT pr_key, {', '.join(_MONITOR_FIELDS)} FROM auto_retest"
+
+
+def _monitor_record(row):
+    if row is None:
+        return _MONITOR_DEFAULTS.copy()
+    result = dict(zip(_MONITOR_FIELDS, row[1:]))
+    for field in ("enabled", "ai_enabled"):
+        result[field] = bool(result[field])
+    if result["failure_threshold"] is None:
+        result["failure_threshold"] = DEFAULT_FAILURE_THRESHOLD
+    return result
+
+
 def get_auto_retest_state(db_path=None):
-    """
-    Get auto-retest configuration for all PRs
-
-    Args:
-        db_path: Optional database path (defaults to DB_PATH)
-
-    Returns:
-        dict: Map of pr_key ("owner/repo/number") ->
-              {"enabled": bool, "ai_enabled": bool, "failure_threshold": int}
-
-    Raises:
-        RuntimeError: If database operation fails
-    """
-    path = db_path or DB_PATH
+    """Get shared monitor settings and attribution keyed by PR."""
     conn = None
     try:
-        conn = sqlite3.connect(path)
-        cursor = conn.cursor()
-
-        cursor.execute("SELECT pr_key, enabled, ai_enabled, failure_threshold FROM auto_retest")
-        return {
-            row[0]: {
-                "enabled": bool(row[1]),
-                "ai_enabled": bool(row[2]),
-                "failure_threshold": int(row[3]) if row[3] is not None else DEFAULT_FAILURE_THRESHOLD,
-            }
-            for row in cursor.fetchall()
-        }
+        conn = sqlite3.connect(db_path or DB_PATH)
+        return {row[0]: _monitor_record(row) for row in conn.execute(_MONITOR_SELECT)}
     except sqlite3.Error as e:
-        raise RuntimeError(f"Failed to get auto-retest state: {e}")
+        raise RuntimeError(f"Failed to get auto-retest state: {e}") from e
     finally:
-        if conn:
+        if conn is not None:
             conn.close()
 
 
-def set_auto_retest_state(pr_key, enabled, ai_enabled=None, failure_threshold=None, db_path=None):
-    """
-    Set auto-retest configuration for a PR
-
-    Args:
-        pr_key: PR identifier ("owner/repo/number")
-        enabled: Whether auto-retest is enabled
-        ai_enabled: Whether AI permafail analysis runs at the failure threshold.
-                    None keeps the stored value (default 0 for a new PR).
-        failure_threshold: Consecutive failures that stop auto-retest.
-                           None keeps the stored value (default DEFAULT_FAILURE_THRESHOLD).
-        db_path: Optional database path (defaults to DB_PATH)
-
-    Raises:
-        RuntimeError: If database operation fails
-    """
-    path = db_path or DB_PATH
-    ai_value = None if ai_enabled is None else (1 if ai_enabled else 0)
-    threshold_value = None if failure_threshold is None else int(failure_threshold)
+def set_auto_retest_state(pr_key, enabled=None, ai_enabled=None, failure_threshold=None,
+                          db_path=None, *, actor=None, reason=None):
+    """Patch specified fields and audit actual changes in one write transaction."""
     conn = None
     try:
-        conn = sqlite3.connect(path)
-        cursor = conn.cursor()
+        conn = sqlite3.connect(db_path or DB_PATH)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(f"{_MONITOR_SELECT} WHERE pr_key = ?", (pr_key,)).fetchone()
+            state = _monitor_record(row)
+            now = datetime.now(UTC).isoformat()
+            changes = {}
+            for field, value in (
+                ("enabled", enabled), ("ai_enabled", ai_enabled),
+                ("failure_threshold", failure_threshold),
+            ):
+                if value is not None and value != state[field]:
+                    changes[field] = value
+                    state[field] = value
+                    if field != "failure_threshold":
+                        state[f"{field}_by"] = actor
+                        state[f"{field}_at"] = now if actor else None
 
-        cursor.execute("""
-            INSERT INTO auto_retest (pr_key, enabled, updated_at, ai_enabled, failure_threshold)
-            VALUES (?, ?, ?, COALESCE(?, 0), COALESCE(?, ?))
-            ON CONFLICT(pr_key) DO UPDATE SET
-                enabled = excluded.enabled,
-                updated_at = excluded.updated_at,
-                ai_enabled = COALESCE(?, auto_retest.ai_enabled),
-                failure_threshold = COALESCE(?, auto_retest.failure_threshold)
-        """, (pr_key, 1 if enabled else 0, datetime.now(UTC).isoformat(),
-              ai_value, threshold_value, DEFAULT_FAILURE_THRESHOLD,
-              ai_value, threshold_value))
+            if changes or (row is None and actor is None):
+                conn.execute("""
+                    INSERT INTO auto_retest (
+                        pr_key, updated_at, enabled, ai_enabled, failure_threshold,
+                        enabled_by, enabled_at, ai_enabled_by, ai_enabled_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(pr_key) DO UPDATE SET
+                        updated_at = excluded.updated_at,
+                        enabled = excluded.enabled,
+                        ai_enabled = excluded.ai_enabled,
+                        failure_threshold = excluded.failure_threshold,
+                        enabled_by = excluded.enabled_by,
+                        enabled_at = excluded.enabled_at,
+                        ai_enabled_by = excluded.ai_enabled_by,
+                        ai_enabled_at = excluded.ai_enabled_at
+                """, (pr_key, now, *(state[field] for field in _MONITOR_FIELDS)))
 
-        conn.commit()
+            if actor is not None:
+                if "enabled" in changes:
+                    action = "auto-retest-enable" if enabled else "auto-retest-disable"
+                    _insert_audit(conn, actor, action, pr_key, reason or "no reason given", now)
+                config_changes = [
+                    f"{key}={changes[key]}" for key in ("ai_enabled", "failure_threshold") if key in changes
+                ]
+                if config_changes:
+                    _insert_audit(conn, actor, "auto-retest-config", pr_key, "; ".join(config_changes), now)
+            return state
     except sqlite3.Error as e:
-        raise RuntimeError(f"Failed to set auto-retest state for {pr_key}: {e}")
+        raise RuntimeError(f"Failed to set auto-retest state for {pr_key}: {e}") from e
     finally:
-        if conn:
+        if conn is not None:
             conn.close()
+
+
+def _insert_audit(conn, actor, action, target, result, timestamp):
+    conn.execute("""
+        INSERT INTO audit_log (timestamp, actor, action, target, result)
+        VALUES (?, ?, ?, ?, ?)
+    """, (timestamp, str(actor)[:200], str(action)[:50], str(target)[:500], str(result)[:500]))
 
 
 def record_audit(actor, action, target, result, db_path=None):
@@ -518,11 +539,7 @@ def record_audit(actor, action, target, result, db_path=None):
     conn = None
     try:
         conn = sqlite3.connect(path)
-        conn.execute("""
-            INSERT INTO audit_log (timestamp, actor, action, target, result)
-            VALUES (?, ?, ?, ?, ?)
-        """, (datetime.now(UTC).isoformat(), str(actor)[:200], str(action)[:50],
-              str(target)[:500], str(result)[:500]))
+        _insert_audit(conn, actor, action, target, result, datetime.now(UTC).isoformat())
         conn.commit()
     except sqlite3.Error as e:
         print(f"[ERROR] Failed to record audit entry ({action} by {actor}): {e}")

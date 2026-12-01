@@ -26,6 +26,10 @@ def client(db_path):
         yield client
 
 
+ATTRIBUTION_FIELDS = ("enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at")
+UNATTRIBUTED = dict.fromkeys(ATTRIBUTION_FIELDS)
+
+
 # ========== DB helper tests ==========
 
 def test_get_auto_retest_state_empty(db_path):
@@ -44,11 +48,13 @@ def test_set_and_get_auto_retest_state(db_path):
             "enabled": True,
             "ai_enabled": False,
             "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
+            **UNATTRIBUTED,
         },
         "openshift/origin/99": {
             "enabled": False,
             "ai_enabled": False,
             "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
+            **UNATTRIBUTED,
         },
     }
 
@@ -69,7 +75,7 @@ def test_set_ai_enabled_and_threshold(db_path):
 
     state = get_auto_retest_state(db_path=db_path)
     assert state == {
-        "openshift/origin/99": {"enabled": True, "ai_enabled": True, "failure_threshold": 5},
+        "openshift/origin/99": {"enabled": True, "ai_enabled": True, "failure_threshold": 5, **UNATTRIBUTED},
     }
 
 
@@ -81,7 +87,7 @@ def test_set_auto_retest_state_preserves_unset_fields(db_path):
 
     state = get_auto_retest_state(db_path=db_path)
     assert state == {
-        "openshift/origin/99": {"enabled": False, "ai_enabled": True, "failure_threshold": 5},
+        "openshift/origin/99": {"enabled": False, "ai_enabled": True, "failure_threshold": 5, **UNATTRIBUTED},
     }
 
 
@@ -108,6 +114,7 @@ def test_init_db_migrates_legacy_auto_retest_table(tmp_path):
             "enabled": True,
             "ai_enabled": False,
             "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
+            **UNATTRIBUTED,
         },
     }
 
@@ -128,16 +135,13 @@ def test_api_set_then_get(client):
         "enabled": True
     })
     assert response.status_code == 200
-    assert response.get_json() == {"success": True}
-
-    response = client.get('/api/auto-retest')
-    assert response.get_json() == {
-        "openshift/ovn-kubernetes/1234": {
-            "enabled": True,
-            "ai_enabled": False,
-            "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
-        },
-    }
+    result = response.get_json()
+    assert result["success"] is True
+    state = client.get('/api/auto-retest').get_json()
+    assert state == {"openshift/ovn-kubernetes/1234": result["state"]}
+    assert result["state"]["enabled"] is True
+    assert result["state"]["ai_enabled"] is False
+    assert result["state"]["failure_threshold"] == DEFAULT_FAILURE_THRESHOLD
 
 
 def test_api_set_disable(client):
@@ -160,9 +164,8 @@ def test_api_set_ai_enabled_and_threshold(client):
     assert response.status_code == 200
 
     response = client.get('/api/auto-retest')
-    assert response.get_json() == {
-        "o/r/1": {"enabled": True, "ai_enabled": True, "failure_threshold": 5},
-    }
+    state = response.get_json()["o/r/1"]
+    assert (state["enabled"], state["ai_enabled"], state["failure_threshold"]) == (True, True, 5)
 
 
 def test_api_set_invalid_ai_enabled(client):
@@ -260,8 +263,66 @@ def test_api_disable_records_audit_reason(client, db_path):
 
 def test_api_disable_without_reason_records_default(client, db_path):
     """Disabling without a reason still records an audit entry."""
+    client.post('/api/auto-retest', json={"pr_key": "o/r/1", "enabled": True})
     client.post('/api/auto-retest', json={"pr_key": "o/r/1", "enabled": False})
 
     entries = get_audit_log(limit=5, db_path=db_path)
     assert entries[0]["action"] == "auto-retest-disable"
     assert entries[0]["result"] == "no reason given"
+
+
+def test_independent_toggles_keep_last_transition_actor(client, monkeypatch):
+    actor = "Jamie"
+    monkeypatch.setattr("pr_ci_dashboard.server.current_actor", lambda: actor)
+    key = "o/r/1"
+
+    first = client.post('/api/auto-retest', json={"pr_key": key, "enabled": True})
+    assert first.get_json()["state"]["ai_enabled_by"] is None
+    assert first.get_json()["state"]["enabled_by"] == "Jamie"
+
+    actor = "Alex"
+    assert client.post('/api/auto-retest', json={"pr_key": key, "ai_enabled": True}).status_code == 200
+    assert client.post('/api/auto-retest', json={"pr_key": key, "ai_enabled": False}).status_code == 200
+
+    actor = "Morgan"
+    assert client.post('/api/auto-retest', json={"pr_key": key, "failure_threshold": 5}).status_code == 200
+    assert client.post('/api/auto-retest', json={"pr_key": key, "ai_enabled": False}).status_code == 200
+    state = client.get('/api/auto-retest').get_json()[key]
+    assert state["enabled"] is True
+    assert state["enabled_by"] == "Jamie"
+    assert state["enabled_at"]
+    assert state["ai_enabled"] is False
+    assert state["ai_enabled_by"] == "Alex"
+    assert state["ai_enabled_at"]
+
+
+def test_concurrent_partial_updates_preserve_both_switches(client):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(2)
+    key = "o/r/1"
+
+    def set_switch(field):
+        with app.test_client() as teammate:
+            start.wait(timeout=5)
+            return teammate.post('/api/auto-retest', json={"pr_key": key, field: True}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(set_switch, ("enabled", "ai_enabled"))) == [200, 200]
+
+    state = client.get('/api/auto-retest').get_json()[key]
+    assert state["enabled"] and state["ai_enabled"]
+
+
+@pytest.mark.parametrize("payload", [{"enabled": None}, {"ai_enabled": None}, {"reason": "no setting"}])
+def test_invalid_patch_fields(client, payload):
+    assert client.post('/api/auto-retest', json={"pr_key": "o/r/1", **payload}).status_code == 400
+
+
+def test_audit_failure_rolls_back_settings(client, db_path):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""CREATE TRIGGER reject_audit BEFORE INSERT ON audit_log
+                        BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    assert client.post('/api/auto-retest', json={"pr_key": "o/r/1", "enabled": True}).status_code == 500
+    assert client.get('/api/auto-retest').get_json() == {}

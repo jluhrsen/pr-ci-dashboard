@@ -94,7 +94,7 @@ problems are tracked in
 The `auto_retest` table stores, by `owner/repo/PR-number`, the enabled flag,
 the AI permafail analysis switch (off by default), and the consecutive-failure
 limit that stops retesting (default 3, range 1–10). Every browser loads these
-rows and starts its own 30-second polling interval. State transitions,
+rows on a shared 30-second timer in each browser. Each switch stores its own last actor and time. An untouched off switch shows Default. State transitions,
 cooldowns, failure counters, and retest-limit marks live only in JavaScript
 memory.
 
@@ -141,7 +141,8 @@ helpers' JSON output directly.
 | `POST /api/jobs/override` | Override a cached permafail |
 | `POST /api/jobs/delete-cache` | Remove cached results |
 | `GET /api/pr/.../permafails` | Cached permafails for one PR |
-| `GET/POST /api/auto-retest` | Read or change monitors, AI switch, failure limit |
+| `GET /api/auto-retest` | Read shared settings and both switches’ attribution |
+| `POST /api/auto-retest` | Patch any provided combination of retest, AI switch, and failure limit. Audit actual transitions only. |
 | `GET /api/audit` | Read recent audit entries |
 | `/api/github/oauth/*` | GitHub device-flow lifecycle |
 | `/api/google/oauth/*` | Google login lifecycle |
@@ -157,7 +158,7 @@ bind is tracked in
 SQLite contains three tables:
 
 - `job_analyses(job_url primary key, ...)`;
-- `auto_retest(pr_key primary key, enabled, updated_at, ai_enabled, failure_threshold)`;
+- `auto_retest(pr_key primary key, enabled, updated_at, ai_enabled, failure_threshold, enabled_by, enabled_at, ai_enabled_by, ai_enabled_at)`;
 - `audit_log(id, timestamp, actor, action, target, result)`.
 
 GitHub tokens, Google ADC dictionaries, pending device flows, rate-limit
