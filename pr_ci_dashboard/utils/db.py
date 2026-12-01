@@ -146,9 +146,16 @@ def init_db(db_path=None):
             cursor.execute("ALTER TABLE auto_retest ADD COLUMN failure_threshold "
                            f"INTEGER NOT NULL DEFAULT {DEFAULT_FAILURE_THRESHOLD}")
 
-        for column in ("enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at"):
+        for column in ("enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at", "ai_enabled_subject", "ai_paused_at"):
             if column not in existing_columns:
                 cursor.execute(f"ALTER TABLE auto_retest ADD COLUMN {column} TEXT")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS chai_tokens (
+                subject TEXT PRIMARY KEY,
+                ciphertext BLOB NOT NULL
+            )
+        """)
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
@@ -428,10 +435,11 @@ def delete_cached_analyses(job_urls, db_path=None):
 
 _MONITOR_FIELDS = (
     "enabled", "ai_enabled", "failure_threshold",
-    "enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at",
+    "enabled_by", "enabled_at", "ai_enabled_by", "ai_enabled_at", "ai_enabled_subject", "ai_paused_at",
 )
 _MONITOR_DEFAULTS = dict.fromkeys(_MONITOR_FIELDS)
-_MONITOR_DEFAULTS.update(enabled=False, ai_enabled=False, failure_threshold=DEFAULT_FAILURE_THRESHOLD)
+_MONITOR_DEFAULTS.update(enabled=False, ai_enabled=False, failure_threshold=DEFAULT_FAILURE_THRESHOLD,
+                         ai_needs_reconnect=False)
 _MONITOR_SELECT = f"SELECT pr_key, {', '.join(_MONITOR_FIELDS)} FROM auto_retest"
 
 
@@ -441,17 +449,25 @@ def _monitor_record(row):
     result = dict(zip(_MONITOR_FIELDS, row[1:]))
     for field in ("enabled", "ai_enabled"):
         result[field] = bool(result[field])
+    result["ai_needs_reconnect"] = bool(result["ai_enabled"] and (
+        result["ai_paused_at"] or not result["ai_enabled_subject"]
+    ))
     if result["failure_threshold"] is None:
         result["failure_threshold"] = DEFAULT_FAILURE_THRESHOLD
     return result
 
 
-def get_auto_retest_state(db_path=None):
+def get_auto_retest_state(db_path=None, *, include_subjects=False):
     """Get shared monitor settings and attribution keyed by PR."""
     conn = None
     try:
         conn = sqlite3.connect(db_path or DB_PATH)
-        return {row[0]: _monitor_record(row) for row in conn.execute(_MONITOR_SELECT)}
+        state = {row[0]: _monitor_record(row) for row in conn.execute(_MONITOR_SELECT)}
+        if not include_subjects:
+            for record in state.values():
+                record.pop("ai_enabled_subject")
+                record.pop("ai_paused_at")
+        return state
     except sqlite3.Error as e:
         raise RuntimeError(f"Failed to get auto-retest state: {e}") from e
     finally:
@@ -460,7 +476,7 @@ def get_auto_retest_state(db_path=None):
 
 
 def set_auto_retest_state(pr_key, enabled=None, ai_enabled=None, failure_threshold=None,
-                          db_path=None, *, actor=None, reason=None):
+                          db_path=None, *, actor=None, reason=None, subject=None):
     """Patch specified fields and audit actual changes in one write transaction."""
     conn = None
     try:
@@ -482,12 +498,17 @@ def set_auto_retest_state(pr_key, enabled=None, ai_enabled=None, failure_thresho
                         state[f"{field}_by"] = actor
                         state[f"{field}_at"] = now if actor else None
 
+            if "ai_enabled" in changes:
+                state["ai_enabled_subject"] = subject if ai_enabled else None
+                state["ai_paused_at"] = None
+                state["ai_needs_reconnect"] = bool(ai_enabled and not subject)
+
             if changes or (row is None and actor is None):
                 conn.execute("""
                     INSERT INTO auto_retest (
                         pr_key, updated_at, enabled, ai_enabled, failure_threshold,
-                        enabled_by, enabled_at, ai_enabled_by, ai_enabled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        enabled_by, enabled_at, ai_enabled_by, ai_enabled_at, ai_enabled_subject, ai_paused_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(pr_key) DO UPDATE SET
                         updated_at = excluded.updated_at,
                         enabled = excluded.enabled,
@@ -496,7 +517,9 @@ def set_auto_retest_state(pr_key, enabled=None, ai_enabled=None, failure_thresho
                         enabled_by = excluded.enabled_by,
                         enabled_at = excluded.enabled_at,
                         ai_enabled_by = excluded.ai_enabled_by,
-                        ai_enabled_at = excluded.ai_enabled_at
+                        ai_enabled_at = excluded.ai_enabled_at,
+                        ai_enabled_subject = excluded.ai_enabled_subject,
+                        ai_paused_at = excluded.ai_paused_at
                 """, (pr_key, now, *(state[field] for field in _MONITOR_FIELDS)))
 
             if actor is not None:

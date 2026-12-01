@@ -218,6 +218,7 @@ async function init() {
     // Show GitHub / Google connect UI if per-user OAuth is configured server-side
     initGithubConnect();
     initGoogleConnect();
+    initChaiSettings();
 
     // Update auto-retest monitor panel
     updateAutoRetestMonitor();
@@ -426,7 +427,7 @@ async function initGoogleConnect() {
             e.preventDefault();
             await fetch('/api/google/oauth/disconnect', {method: 'POST'});
             renderGoogleState(null);
-            showToast('Google signed out; analysis uses the shared credentials again', 'info');
+            showToast('Google signed out', 'info');
         });
 
         // Surface login redirect outcomes (set by the OAuth callback)
@@ -531,6 +532,12 @@ function resetJobEvaluationState(prKey) {
     }
 }
 
+function monitorSwitchStatus(label, field, record) {
+    const status = switchStatus(label, record[field], record[`${field}_by`]);
+    return field === 'ai_enabled' && record.ai_needs_reconnect
+        ? `${status} · Needs reconnect` : status;
+}
+
 function syncMonitorInputs(prKey, {commitThreshold = false} = {}) {
     const record = monitorAttribution.get(prKey) || {};
     const inputs = document.querySelectorAll('.auto-retest-control input[data-pr-key]');
@@ -538,10 +545,10 @@ function syncMonitorInputs(prKey, {commitThreshold = false} = {}) {
         if (input.dataset.prKey !== prKey) continue;
         if (input.classList.contains('auto-retest-toggle')) {
             input.checked = record.enabled === true;
-            input.parentElement.querySelector("span").textContent = switchStatus('Auto-retest', input.checked, record.enabled_by);
+            input.parentElement.querySelector("span").textContent = monitorSwitchStatus('Auto-retest', 'enabled', record);
         } else if (input.classList.contains('ai-analysis-toggle')) {
             input.checked = record.ai_enabled === true;
-            input.parentElement.querySelector("span").textContent = switchStatus('AI permafail', input.checked, record.ai_enabled_by);
+            input.parentElement.querySelector("span").textContent = monitorSwitchStatus('AI permafail', 'ai_enabled', record);
         } else if (commitThreshold || input !== document.activeElement) {
             input.value = getFailureThreshold(prKey);
         }
@@ -726,7 +733,7 @@ function updateAutoRetestMonitor() {
             toggle.onchange = () => changeMonitorSetting(prKey, field, toggle.checked, 'manual (monitor panel)');
             toggleLabel.append(
                 toggle,
-                document.createTextNode(switchStatus(label, record[field], record[`${field}_by`])),
+                document.createTextNode(monitorSwitchStatus(label, field, record)),
             );
             settings.appendChild(toggleLabel);
         }
@@ -1246,6 +1253,7 @@ async function checkPermafailBeforeRetest(owner, repo, number, job, prKey, runni
             console.log(`Using cached permafail result for ${job.name}: ${result.permafail ? 'PERMAFAIL' : 'OK'}`);
             showToast(`Using cached analysis for ${job.name}`, 'info');
         } else {
+            if (monitorAttribution.get(prKey)?.ai_can_run_here === false) return;
             // No cache, run fresh analysis
             console.log(`No cached result for ${job.name}, running fresh analysis...`);
             showToast(`Analyzing ${job.name} with AI (first time)...`, 'info');
@@ -1257,11 +1265,13 @@ async function checkPermafailBeforeRetest(owner, repo, number, job, prKey, runni
                     pr: `${owner}/${repo}#${number}`,
                     repo: `${owner}/${repo}`,
                     job_name: job.name,
+                    automatic: true,
                     job_urls: jobUrls
                 })
             });
 
             result = await response.json();
+            if (response.status === 409) await loadAutoRetestState();
         }
 
         if (result.error) {
@@ -1965,7 +1975,7 @@ function createPRCard(pr) {
 
     toggleLabel.appendChild(toggleCheckbox);
     const monitor = monitorAttribution.get(prKey) || {};
-    toggleLabel.appendChild(createElement('span', '', switchStatus('Auto-retest', toggleCheckbox.checked, monitor.enabled_by)));
+    toggleLabel.appendChild(createElement('span', '', monitorSwitchStatus('Auto-retest', 'enabled', monitor)));
     autoRetestControl.appendChild(toggleLabel);
 
     // Failure limit: retesting stops once a job hits this many failures in a row
@@ -1989,11 +1999,11 @@ function createPRCard(pr) {
     aiCheckbox.type = 'checkbox';
     aiCheckbox.dataset.prKey = prKey;
     aiCheckbox.checked = isAiAnalysisEnabled(prKey);
-    aiLabel.title = 'At the limit, run Claude permafail analysis: retesting continues '
+    aiLabel.title = 'At the limit, run permafail analysis: retesting continues '
         + 'when the failure is not a permafail, and stops when it is. '
         + 'Off means retesting just stops at the limit.';
     aiLabel.appendChild(aiCheckbox);
-    aiLabel.appendChild(createElement('span', '', switchStatus('AI permafail', aiCheckbox.checked, monitor.ai_enabled_by)));
+    aiLabel.appendChild(createElement('span', '', monitorSwitchStatus('AI permafail', 'ai_enabled', monitor)));
     autoRetestControl.appendChild(aiLabel);
 
     // Job sections container
@@ -2274,6 +2284,7 @@ async function handleFailedJob(job, consecutiveFailures, owner, repo, pr) {
     }
 
     if (consecutiveFailures === failureThreshold) {
+        if (monitorAttribution.get(prKey)?.ai_can_run_here === false) return;
         // Limit reached: check for permafail
         const jobUrls = job.urls || [];
 
@@ -2291,6 +2302,7 @@ async function handleFailedJob(job, consecutiveFailures, owner, repo, pr) {
                     pr: `${owner}/${repo}#${pr}`,
                     repo: `${owner}/${repo}`,
                     job_name: job.name,
+                    automatic: true,
                     job_urls: jobUrls.slice(0, 10)  // Send up to 10 URLs for pattern detection
                 })
             });
@@ -2663,7 +2675,7 @@ function showTerminalModal(jobName = '') {
         if (jobName) {
             header.textContent = `Analysis: ${jobName}`;
         } else {
-            header.textContent = 'Claude CLI Analysis';
+            header.textContent = 'Permafail analysis';
         }
     }
 
@@ -2705,7 +2717,8 @@ async function analyzeWithStreaming(pr, repo, jobName, jobUrls) {
             })
         }).then(async response => {
             if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
+                const error = await response.json().catch(() => ({}));
+                throw new Error(error.error || `HTTP ${response.status}`);
             }
 
             const reader = response.body.getReader();
@@ -2743,9 +2756,47 @@ async function analyzeWithStreaming(pr, repo, jobName, jobUrls) {
                     }
                 }
             }
+            throw new Error("Analysis ended before a result was available");
         }).catch(error => {
             appendTerminalLine('Connection error: ' + error.message);
             reject(error);
         });
     });
+}
+
+
+async function initChaiSettings() {
+    const panel = document.getElementById('chai-settings');
+    const form = document.getElementById('chai-token-form');
+    const input = document.getElementById('chai-token');
+    const remove = document.getElementById('chai-token-remove');
+    const status = document.getElementById('chai-token-status');
+
+    async function update(method = 'GET', body) {
+        try {
+            const response = await fetch('/api/chai/token', {
+                method,
+                headers: {'Content-Type': 'application/json'},
+                body: body ? JSON.stringify(body) : undefined,
+                cache: 'no-store',
+            });
+            const state = await response.json();
+            if (!response.ok) throw new Error(state.error || 'Chai settings are unavailable');
+            panel.classList.toggle('hidden', !state.enabled);
+            status.textContent = state.connected ? 'Token saved' : 'No token saved';
+            remove.disabled = !state.connected;
+            if (method !== 'GET') await loadAutoRetestState();
+        } catch (error) {
+            if (method !== 'GET') showToast(error.message, 'error');
+        }
+    }
+
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const token = input.value;
+        input.value = '';
+        await update('POST', {token});
+    };
+    remove.onclick = () => update('DELETE');
+    await update();
 }

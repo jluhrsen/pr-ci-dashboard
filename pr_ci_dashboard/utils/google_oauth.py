@@ -104,9 +104,9 @@ def exchange_code(client_id, client_secret, code, redirect_uri, code_verifier):
     return result
 
 
-def email_from_id_token(id_token, client_id=None):
+def claims_from_id_token(id_token, client_id=None):
     """
-    Extract the email claim from an id_token JWT payload.
+    Extract claims from a Google token received over the OAuth back channel.
 
     Signature verification is intentionally skipped, per Google's OIDC
     documentation for the server-side flow: when the ID token is received
@@ -137,9 +137,13 @@ def email_from_id_token(id_token, client_id=None):
         if hosted_domain() and payload.get('hd') != hosted_domain():
             return None
 
-        return payload.get('email')
+        return payload
     except Exception:
         return None
+
+
+def email_from_id_token(id_token, client_id=None):
+    return (claims_from_id_token(id_token, client_id) or {}).get("email")
 
 
 def build_adc(client_id, client_secret, refresh_token):

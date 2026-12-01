@@ -34,12 +34,12 @@ from .api.jobs import get_pr_jobs
 from .api.retest import retest_jobs
 from .utils.job_executor import get_pr_state
 from .api.analysis import analysis_bp
+from .api.chai_settings import chai_bp, public_monitor_record
 
 app = Flask(__name__)
 
-# Session cookie signing key. A random key per process means sessions (and
-# the in-memory OAuth tokens they point at) do not survive a restart, which
-# is the intended memory-only token model.
+# A deployment-provided signing key keeps cookies verifiable across restarts.
+# In-memory OAuth sessions still require signing in again after a restart.
 app.secret_key = os.environ.get('DASHBOARD_SECRET_KEY') or py_secrets.token_hex(32)
 
 # Session cookie hardening. Secure is opt-in because Phase 1 access is plain
@@ -149,6 +149,7 @@ def csrf_protect():
 
 # Register blueprints
 app.register_blueprint(analysis_bp)
+app.register_blueprint(chai_bp)
 
 # Global state
 DEFAULT_QUERY = "is:pr is:open archived:false author:openshift-pr-manager[bot]"
@@ -506,8 +507,9 @@ def api_google_oauth_callback():
         print(f"[ERROR] Google token exchange failed: {e}")
         return redirect('/?google_auth=failed')
 
-    email = google_oauth.email_from_id_token(tokens.get('id_token', ''), client_id=client_id)
-    if not email:
+    claims = google_oauth.claims_from_id_token(tokens.get('id_token', ''), client_id=client_id) or {}
+    email, subject = claims.get("email"), claims.get("sub")
+    if not isinstance(email, str) or not email or not isinstance(subject, str) or not subject:
         # Bad claims (wrong domain, expired, wrong audience): no session
         print("[ERROR] Google sign-in rejected: id_token claims failed validation")
         return redirect('/?google_auth=failed')
@@ -515,6 +517,7 @@ def api_google_oauth_callback():
     GOOGLE_SESSIONS[sid] = {
         "adc": google_oauth.build_adc(client_id, client_secret, tokens['refresh_token']),
         "email": email,
+        "sub": subject,
         "last_seen": time.time()
     }
     return redirect('/')
@@ -533,8 +536,9 @@ def api_google_oauth_disconnect():
 def api_auto_retest_get():
     """Return shared monitor settings and attribution for all PRs."""
     try:
-        state = get_auto_retest_state(db_path=app.config.get('DB_PATH'))
-        return jsonify(state)
+        state = get_auto_retest_state(db_path=app.config.get('DB_PATH'), include_subjects=True)
+        subject = (get_session_google() or {}).get('sub')
+        return jsonify({key: public_monitor_record(record, subject) for key, record in state.items()})
     except Exception as e:
         return jsonify({"error": f"Internal server error: {str(e)}"}), 500
 
@@ -571,13 +575,15 @@ def api_auto_retest_set():
             }), 400
 
     reason = data.get('reason')
+    subject = (get_session_google() or {}).get('sub')
     try:
         state = set_auto_retest_state(
             pr_key, data.get('enabled'), ai_enabled=data.get('ai_enabled'),
             failure_threshold=failure_threshold, db_path=app.config.get('DB_PATH'),
             actor=current_actor(), reason=reason.strip() if isinstance(reason, str) else None,
+            subject=subject,
         )
-        return jsonify({"success": True, "state": state})
+        return jsonify(success=True, state=public_monitor_record(state, subject))
     except RuntimeError:
         app.logger.exception("Failed to save monitor settings")
         return jsonify({"error": "Could not save monitor settings"}), 500

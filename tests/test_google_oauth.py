@@ -35,7 +35,7 @@ def oauth_env(monkeypatch):
 
 def _fake_id_token(email, iss='https://accounts.google.com', aud='cid.apps.googleusercontent.com', exp_offset=3600):
     import time
-    claims = {'email': email, 'iss': iss, 'aud': aud, 'exp': time.time() + exp_offset}
+    claims = {'email': email, 'sub': 'test-subject', 'iss': iss, 'aud': aud, 'exp': time.time() + exp_offset}
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
     return f'header.{payload}.signature'
 

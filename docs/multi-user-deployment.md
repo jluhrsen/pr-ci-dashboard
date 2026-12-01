@@ -213,3 +213,30 @@ Relevant tracking issues:
 - [#6 — bounded and cached polling](https://github.com/jluhrsen/pr-ci-dashboard/issues/6)
 - [#7 — reproducible production builds](https://github.com/jluhrsen/pr-ci-dashboard/issues/7)
 - [#8 — safe local bind defaults](https://github.com/jluhrsen/pr-ci-dashboard/issues/8)
+
+### Chai analysis pilot
+
+Set `CHAI_MCP_ENDPOINT` to the HTTPS URL for the configured Chai persona.
+Mount a Secret containing a Fernet key ring and set `CHAI_TOKEN_KEYS_FILE`
+to its path. The inline CHAI_TOKEN_KEYS variable is intended for local
+development. Use a separate stable `DASHBOARD_SECRET_KEY` for cookie signing.
+After a pod restart, in-memory Google sessions require signing in again.
+Personal Chai tokens remain encrypted in the dashboard database and are
+available to the same Google account after sign-in.
+
+Teammates save their tokens in Chai settings. The status confirms local
+storage. The first analysis checks whether Chai accepts the credential.
+During the browser polling transition, automatic Chai analysis waits for
+the teammate who enabled AI to have the dashboard open. If Chai rejects
+a credential, the monitor displays Needs reconnect until the owner
+replaces the token or a teammate takes over by toggling AI off and on. The server worker
+will remove that dependency in the next stage. Unconfigured development
+instances still use the legacy analyzer during this transition. A Route
+used for this pilot must allow responses to remain open for long-running
+analysis requests, including the wait for the first response byte.
+
+To rotate the encryption key, configure the new key first in the comma-separated
+ring followed by previous keys. Stop dashboard writes, run
+`ChaiTokens(db_path, key_ring).rotate()` using the deployment's database and
+ring, and verify the database decrypts with the new key before retiring the
+old keys. Keep the key ring out of images, Git, and application logs.

@@ -1,11 +1,14 @@
 # api/analysis.py
 import json
+import re
 from flask import Blueprint, request, jsonify, current_app, Response
 from ..utils.db import store_analysis, get_permafail_status, get_pr_permafail_status, set_override, delete_cached_analyses, normalize_permafail_result, record_audit
 from ..utils.ai_analyzer import analyze_permafail, analyze_permafail_streaming
 from ..utils.session_store import get_session_google, current_actor, session_id
 from ..utils import validation
 from ..utils import rate_limit
+from ..utils.chai import ChaiAuthError, ChaiError, stream_analysis
+from .chai_settings import chai_enabled, user_client
 
 # Analyses spawn Claude subprocesses - the expensive operation to abuse
 ANALYZE_RATE = (4, 60)
@@ -29,7 +32,7 @@ def _validate_analyze_request(data):
     Returns:
         (pr_number, None) on success, (None, (response, status)) on failure
     """
-    if not data:
+    if not isinstance(data, dict) or not data:
         return None, (jsonify({"error": "Invalid JSON"}), 400)
 
     for field in ["pr", "repo", "job_name", "job_urls"]:
@@ -52,7 +55,7 @@ def _validate_analyze_request(data):
 
     # PR format: "owner/repo#123"
     pr_parts = data["pr"].split("#") if isinstance(data["pr"], str) else []
-    if len(pr_parts) != 2 or not validation.valid_repo_full(pr_parts[0]):
+    if len(pr_parts) != 2 or pr_parts[0].lower() != data["repo"].lower():
         return None, (jsonify({"error": "Invalid PR format"}), 400)
     try:
         pr_number = int(pr_parts[1])
@@ -61,7 +64,67 @@ def _validate_analyze_request(data):
     if not validation.valid_pr_number(pr_number):
         return None, (jsonify({"error": "Invalid PR number"}), 400)
 
+    if len(set(data["job_urls"])) != len(data["job_urls"]):
+        return None, (jsonify({"error": "Job URLs must be distinct"}), 400)
+    if "automatic" in data and type(data["automatic"]) is not bool:
+        return None, (jsonify({"error": "automatic must be a bool"}), 400)
+    if "head_sha" in data and (not isinstance(data["head_sha"], str)
+                               or not re.fullmatch(r"[0-9a-f]{40}", data["head_sha"])):
+        return None, (jsonify({"error": "Invalid head SHA"}), 400)
+
     return pr_number, None
+
+def cache_chai_analysis(data, pr_number, result, db_path):
+    for url, signature in zip(data["job_urls"], result["signatures"], strict=True):
+        store_analysis(url, pr_number, data["repo"], data["job_name"], signature, result, db_path=db_path)
+
+
+def _chai_response(data, pr_number, *, streaming):
+    db_path = current_app.config.get("DB_PATH")
+    actor = current_actor()
+    data = {**data, "pr": f"{data['repo']}#{pr_number}"}
+    target = f"{data['pr']} {data['job_name']}"
+    try:
+        client, on_rejection = user_client(data, pr_number, db_path)
+    except ChaiAuthError as exc:
+        record_audit(actor, "analyze", target, f"error: {exc}", db_path=db_path)
+        return jsonify(error=str(exc), reason=str(exc)), 409
+    except ChaiError as exc:
+        return jsonify(error=str(exc), reason=str(exc)), 503
+
+    def events():
+        try:
+            for event in stream_analysis(client, data):
+                if event["type"] == "result":
+                    result = event["data"]
+                    cache_chai_analysis(data, pr_number, result, db_path)
+                    record_audit(actor, 'analyze', target, f"permafail={result['permafail']}", db_path=db_path)
+                yield event
+        except ChaiAuthError as exc:
+            if on_rejection:
+                on_rejection()
+            record_audit(actor, 'analyze', target, f"error: {exc}", db_path=db_path)
+            yield {"type": "result", "data": {"error": str(exc), "reason": str(exc), "reconnect": True}}
+        except (ChaiError, RuntimeError) as exc:
+            if not isinstance(exc, ChaiError):
+                exc = ChaiError("Could not save the Chai result")
+            record_audit(actor, 'analyze', target, f"error: {exc}", db_path=db_path)
+            yield {"type": "result", "data": {"error": str(exc), "reason": str(exc)}}
+
+    if streaming:
+        return Response(
+            (f"data: {json.dumps(event)}\n\n" for event in events()),
+            mimetype="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    for event in events():
+        if event["type"] == "result":
+            result = event["data"]
+            if "error" in result:
+                return jsonify(result), 409 if result.get("reconnect") else 502
+            return jsonify(permafail=result["permafail"], reason=result["reason"], test_names=result["common_tests"])
+    return jsonify(error="Chai analysis returned no result"), 502
+
 
 analysis_bp = Blueprint('analysis', __name__)
 
@@ -95,6 +158,9 @@ def analyze_job():
 
         if _analyze_rate_limited():
             return jsonify({"error": "Rate limit exceeded; try again shortly"}), 429
+
+        if chai_enabled():
+            return _chai_response(data, pr_number, streaming=False)
 
         # Run AI analysis (as the signed-in Google user when available)
         result = analyze_permafail(
@@ -172,6 +238,9 @@ def analyze_job_stream():
 
         if _analyze_rate_limited():
             return jsonify({"error": "Rate limit exceeded; try again shortly"}), 429
+
+        if chai_enabled():
+            return _chai_response(data, pr_number, streaming=True)
 
         # Capture db_path and session credentials before the generator starts
         # (both need the Flask request context)

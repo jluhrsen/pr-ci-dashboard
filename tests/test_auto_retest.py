@@ -49,12 +49,14 @@ def test_set_and_get_auto_retest_state(db_path):
             "ai_enabled": False,
             "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
             **UNATTRIBUTED,
+            "ai_needs_reconnect": False,
         },
         "openshift/origin/99": {
             "enabled": False,
             "ai_enabled": False,
             "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
             **UNATTRIBUTED,
+            "ai_needs_reconnect": False,
         },
     }
 
@@ -75,7 +77,7 @@ def test_set_ai_enabled_and_threshold(db_path):
 
     state = get_auto_retest_state(db_path=db_path)
     assert state == {
-        "openshift/origin/99": {"enabled": True, "ai_enabled": True, "failure_threshold": 5, **UNATTRIBUTED},
+        "openshift/origin/99": {"enabled": True, "ai_enabled": True, "failure_threshold": 5, **UNATTRIBUTED, "ai_needs_reconnect": True},
     }
 
 
@@ -87,7 +89,7 @@ def test_set_auto_retest_state_preserves_unset_fields(db_path):
 
     state = get_auto_retest_state(db_path=db_path)
     assert state == {
-        "openshift/origin/99": {"enabled": False, "ai_enabled": True, "failure_threshold": 5, **UNATTRIBUTED},
+        "openshift/origin/99": {"enabled": False, "ai_enabled": True, "failure_threshold": 5, **UNATTRIBUTED, "ai_needs_reconnect": True},
     }
 
 
@@ -115,6 +117,7 @@ def test_init_db_migrates_legacy_auto_retest_table(tmp_path):
             "ai_enabled": False,
             "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
             **UNATTRIBUTED,
+            "ai_needs_reconnect": False,
         },
     }
 
