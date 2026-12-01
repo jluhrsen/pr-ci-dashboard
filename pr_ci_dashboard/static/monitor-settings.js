@@ -10,12 +10,13 @@ function switchStatus(label, enabled, actor) {
     return `${label} · ${enabled ? 'On' : 'Off'} · ${actor || (enabled ? 'Unknown' : 'Default')}`;
 }
 
-function shouldResetRetestLimits(previous, next) {
-    return (!previous.enabled && next.enabled)
-        || Boolean(previous.ai_enabled) !== Boolean(next.ai_enabled)
-        || previous.failure_threshold !== next.failure_threshold;
+function monitorSwitchStatus(label, field, record) {
+    const status = switchStatus(label, record[field], record[`${field}_by`]);
+    const issue = field === 'enabled' ? record.retest_issue
+        : (record.ai_needs_reconnect ? 'Needs reconnect' : record.ai_task_issue);
+    return issue ? `${status} · ${issue}` : status;
 }
 
 if (typeof module !== 'undefined') {
-    module.exports = {monitorPatch, switchStatus, shouldResetRetestLimits};
+    module.exports = {monitorPatch, switchStatus, monitorSwitchStatus};
 }

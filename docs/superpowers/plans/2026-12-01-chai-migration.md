@@ -28,6 +28,7 @@ Codex implements each stage. Claude Opus 5 High reviews each stage, including th
 
 ## 5. Verify the OpenShift deployment
 
-- [ ] After the unattended path passes stage 4, remove Vertex scopes, ADC storage and legacy analysis code. Remove Claude and ai-helpers from the container and remove Vertex settings from the deployment. Preserve Red Hat identity sign-in and GitHub retest authentication.
-- [ ] Use the CI-published `quay.io/jluhrsen/pr-ci-dashboard:<sha12>` image in deployment and keep the single-pod SQLite PVC topology. Verify credential key mounting, probes, and OpenShift-compatible container permissions. Make health checks fail if required schema migrations or tables are missing.
-- [ ] Run the complete Python suite, JS check, and a container smoke test. In the target namespace, check Route sign-in, Chai DNS and TLS, PVC recovery, and the shared two-user workflow.
+- [x] After the unattended path passes stage 4, remove Vertex scopes, ADC storage and legacy analysis code. Remove Claude and ai-helpers from the container and remove Vertex settings from the deployment. Preserve Red Hat identity sign-in and GitHub retest authentication.
+- [x] Use the CI-published `quay.io/jluhrsen/pr-ci-dashboard:<sha12>` image in deployment and keep the single-pod SQLite PVC topology. Verify credential key mounting, probes, and OpenShift-compatible container permissions. Make health checks fail if required schema migrations or tables are missing.
+- [x] Run the complete Python suite, JS check, and a container smoke test.
+- [ ] In the target namespace, check Route sign-in, Chai DNS and TLS, PVC recovery, and the shared two-user workflow.

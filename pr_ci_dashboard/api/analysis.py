@@ -1,17 +1,15 @@
 # api/analysis.py
 import json
 import re
-import os
 from flask import Blueprint, request, jsonify, current_app, Response
 from ..utils.db import store_analysis, get_permafail_status, get_pr_permafail_status, set_override, delete_cached_analyses, normalize_permafail_result, record_audit
-from ..utils.ai_analyzer import analyze_permafail, analyze_permafail_streaming
-from ..utils.session_store import get_session_google, current_actor, session_id
+from ..utils.session_store import current_actor, session_id
 from ..utils import validation
 from ..utils import rate_limit
 from ..utils.chai import ChaiAuthError, ChaiError, stream_analysis
 from .chai_settings import chai_enabled, user_client
 
-# Analyses spawn Claude subprocesses - the expensive operation to abuse
+# Bound user-initiated Chai analysis requests.
 ANALYZE_RATE = (4, 60)
 
 
@@ -19,15 +17,9 @@ def _analyze_rate_limited():
     return not rate_limit.allow(f'analyze:{session_id()}', *ANALYZE_RATE)
 
 
-def _session_google_adc():
-    """Per-user Google credentials for Vertex, or None (pod-level fallback)."""
-    google = get_session_google()
-    return google['adc'] if google else None
-
-
 def _validate_analyze_request(data):
     """Validate an analyze request body. These values are embedded in the
-    Claude analysis prompt and determine which artifacts get fetched, so
+    Chai analysis prompt and determine which artifacts get fetched, so
     they are strictly checked.
 
     Returns:
@@ -73,7 +65,7 @@ def _validate_analyze_request(data):
                                or not re.fullmatch(r"[0-9a-f]{40}", data["head_sha"])):
         return None, (jsonify({"error": "Invalid head SHA"}), 400)
 
-    if data.get("automatic") and os.getenv("DASHBOARD_SERVER_MONITORS", "").lower() in ("1", "true", "yes", "on"):
+    if data.get("automatic"):
         return None, (jsonify(error="Automatic Chai analysis runs on the server"), 409)
 
     return pr_number, None
@@ -89,7 +81,7 @@ def _chai_response(data, pr_number, *, streaming):
     data = {**data, "pr": f"{data['repo']}#{pr_number}"}
     target = f"{data['pr']} {data['job_name']}"
     try:
-        client, on_rejection = user_client(data, pr_number, db_path)
+        client = user_client(db_path)
     except ChaiAuthError as exc:
         record_audit(actor, "analyze", target, f"error: {exc}", db_path=db_path)
         return jsonify(error=str(exc), reason=str(exc)), 409
@@ -105,8 +97,6 @@ def _chai_response(data, pr_number, *, streaming):
                     record_audit(actor, 'analyze', target, f"permafail={result['permafail']}", db_path=db_path)
                 yield event
         except ChaiAuthError as exc:
-            if on_rejection:
-                on_rejection()
             record_audit(actor, 'analyze', target, f"error: {exc}", db_path=db_path)
             yield {"type": "result", "data": {"error": str(exc), "reason": str(exc), "reconnect": True}}
         except (ChaiError, RuntimeError) as exc:
@@ -132,181 +122,28 @@ def _chai_response(data, pr_number, *, streaming):
 
 analysis_bp = Blueprint('analysis', __name__)
 
+def _request_chai_analysis(*, streaming):
+    data = request.get_json(silent=True)
+    pr_number, error = _validate_analyze_request(data)
+    if error:
+        return error
+    if not chai_enabled():
+        return jsonify(error="Chai analysis is not configured"), 503
+    if _analyze_rate_limited():
+        return jsonify(error="Rate limit exceeded; try again shortly"), 429
+    return _chai_response(data, pr_number, streaming=streaming)
+
+
 @analysis_bp.route('/api/jobs/analyze', methods=['POST'])
 def analyze_job():
-    """
-    Trigger permafail analysis for a job
-
-    Request: {
-        "pr": "openshift/ovn-kubernetes#1234",
-        "repo": "openshift/ovn-kubernetes",
-        "job_name": "e2e-aws-ovn",
-        "job_urls": ["url1", "url2", "url3"]
-    }
-
-    Response: {
-        "permafail": bool,
-        "reason": str,
-        "test_names": []
-    }
-    """
-    try:
-        data = request.get_json(force=True, silent=False)
-    except Exception:
-        return jsonify({"error": "Invalid JSON"}), 400
-
-    try:
-        pr_number, error = _validate_analyze_request(data)
-        if error:
-            return error
-
-        if _analyze_rate_limited():
-            return jsonify({"error": "Rate limit exceeded; try again shortly"}), 429
-
-        if chai_enabled():
-            return _chai_response(data, pr_number, streaming=False)
-
-        # Run AI analysis (as the signed-in Google user when available)
-        result = analyze_permafail(
-            data["job_urls"],
-            data["job_name"],
-            data["pr"],
-            google_adc=_session_google_adc()
-        )
-        record_audit(current_actor(), 'analyze',
-                     f"{data['pr']} {data['job_name']}",
-                     f"error: {result['error']}" if 'error' in result
-                     else f"permafail={normalize_permafail_result(result).get('permafail')}",
-                     db_path=current_app.config.get('DB_PATH'))
-        result = normalize_permafail_result(result)
-
-        # Check if AI analyzer returned an error
-        if "error" in result:
-            print(f"[DEBUG] AI analysis failed: {result.get('error')}")
-            print(f"[DEBUG] NOT caching error result to allow retry")
-            return jsonify({
-                "permafail": False,
-                "reason": "Analysis unavailable, manual check needed",
-                "error": result["error"]
-            })
-
-        # Cache successful results only (don't cache errors)
-        db_path = current_app.config.get('DB_PATH')
-        for i, url in enumerate(data["job_urls"]):
-            signature = result.get("signatures", [])[i] if i < len(result.get("signatures", [])) else {}
-            store_analysis(
-                job_url=url,
-                pr_number=pr_number,
-                repo=data["repo"],
-                job_name=data["job_name"],
-                signature=signature,
-                permafail_result=result,
-                db_path=db_path
-            )
-
-        return jsonify({
-            "permafail": result.get("permafail", False),
-            "reason": result.get("reason", ""),
-            "test_names": result.get("common_tests", [])
-        })
-
-    except Exception as e:
-        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+    """Run a manual Chai analysis and return the final result."""
+    return _request_chai_analysis(streaming=False)
 
 
 @analysis_bp.route('/api/jobs/analyze-stream', methods=['POST'])
 def analyze_job_stream():
-    """
-    Trigger permafail analysis with streaming output via SSE
-
-    Request: {
-        "pr": "openshift/ovn-kubernetes#1234",
-        "repo": "openshift/ovn-kubernetes",
-        "job_name": "e2e-aws-ovn",
-        "job_urls": ["url1", "url2", "url3"]
-    }
-
-    Response: Server-Sent Events stream with:
-        - type: "output" - line of output from Claude CLI
-        - type: "result" - final analysis result
-    """
-    try:
-        data = request.get_json(force=True, silent=False)
-    except Exception:
-        return jsonify({"error": "Invalid JSON"}), 400
-
-    try:
-        pr_number, error = _validate_analyze_request(data)
-        if error:
-            return error
-
-        if _analyze_rate_limited():
-            return jsonify({"error": "Rate limit exceeded; try again shortly"}), 429
-
-        if chai_enabled():
-            return _chai_response(data, pr_number, streaming=True)
-
-        # Capture db_path and session credentials before the generator starts
-        # (both need the Flask request context)
-        db_path = current_app.config.get('DB_PATH')
-        google_adc = _session_google_adc()
-        actor = current_actor()
-
-        def generate():
-            """Generator function for SSE stream"""
-            final_result = None
-
-            try:
-                # Stream analysis output (as the signed-in Google user when available)
-                for event_json in analyze_permafail_streaming(
-                    data["job_urls"],
-                    data["job_name"],
-                    data["pr"],
-                    google_adc=google_adc
-                ):
-                    event = json.loads(event_json)
-
-                    if event["type"] == "result":
-                        final_result = normalize_permafail_result(event["data"])
-                        event["data"] = final_result
-                        event_json = json.dumps(event)
-
-                    # Send as SSE event
-                    yield f"data: {event_json}\n\n"
-            finally:
-                # Cache results even if client disconnects (runs in finally block)
-                print(f"[DEBUG] Finally block: final_result={final_result is not None}, has_error={'error' in final_result if final_result else 'N/A'}")
-                if final_result:
-                    # Cache ALL results including errors, because user saw the terminal output
-                    # and took action. Not caching means they have to analyze again.
-                    print(f"[DEBUG] Caching analysis for {data['job_name']}: {len(data['job_urls'])} URLs, permafail={final_result.get('permafail')}, has_error={'error' in final_result}")
-                    for i, url in enumerate(data["job_urls"]):
-                        signature = final_result.get("signatures", [])[i] if i < len(final_result.get("signatures", [])) else {}
-                        store_analysis(
-                            job_url=url,
-                            pr_number=pr_number,
-                            repo=data["repo"],
-                            job_name=data["job_name"],
-                            signature=signature,
-                            permafail_result=final_result,
-                            db_path=db_path
-                        )
-                    print(f"[DEBUG] Successfully cached {len(data['job_urls'])} URL(s) for {data['job_name']}")
-                else:
-                    print(f"[DEBUG] NOT caching - no final_result")
-
-                # Audit with the actor resolved back in request context
-                if final_result is not None:
-                    record_audit(actor, 'analyze-stream',
-                                 f"{data['pr']} {data['job_name']}",
-                                 f"error: {final_result['error']}" if 'error' in final_result
-                                 else f"permafail={final_result.get('permafail')}",
-                                 db_path=db_path)
-
-        return Response(generate(), mimetype='text/event-stream')
-
-    except Exception as e:
-        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+    """Stream progress for a manual Chai analysis."""
+    return _request_chai_analysis(streaming=True)
 
 
 @analysis_bp.route('/api/jobs/override', methods=['POST'])

@@ -1,4 +1,4 @@
-"""Input validation for values that reach subprocesses or Claude prompts.
+"""Input validation for values that reach subprocesses or Chai prompts.
 
 Everything here rejects rather than sanitizes: values that fail the checks
 never reach a bash script argument, a gh CLI invocation, or an AI analysis

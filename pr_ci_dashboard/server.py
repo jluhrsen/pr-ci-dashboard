@@ -164,7 +164,7 @@ CONFIG = {
 @app.route('/')
 def index():
     """Serve main dashboard page."""
-    return render_template('index.html', server_monitors=server_monitors_enabled())
+    return render_template('index.html')
 
 
 @app.route('/healthz')
@@ -182,13 +182,17 @@ def healthz():
         path = app.config.get('DB_PATH')
         conn = sqlite3.connect(f'file:{path}?mode=rw', uri=True, timeout=2)
         try:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-                "AND name IN ('job_analyses', 'auto_retest', 'audit_log')"
-            ).fetchone()
-            if row[0] != 3:
-                return jsonify({"status": "unhealthy",
-                                "error": "database schema incomplete"}), 503
+            for probe in (
+                "SELECT signature, permafail_result FROM job_analyses LIMIT 0",
+                "SELECT ai_enabled_subject, ai_paused_at FROM auto_retest LIMIT 0",
+                "SELECT action FROM audit_log LIMIT 0",
+                "SELECT ciphertext FROM chai_tokens LIMIT 0",
+                "SELECT pending, run_key FROM monitor_retests LIMIT 0",
+                "SELECT status, task_id FROM monitor_analyses LIMIT 0",
+            ):
+                conn.execute(probe)
+        except sqlite3.Error:
+            return jsonify(status="unhealthy", error="database schema incomplete"), 503
         finally:
             conn.close()
         return jsonify({"status": "ok"})
@@ -464,6 +468,10 @@ def api_google_oauth_status():
     })
 
 
+def _google_redirect_uri():
+    return os.getenv("GOOGLE_OAUTH_REDIRECT_URI") or request.host_url.rstrip('/') + '/api/google/oauth/callback'
+
+
 @app.route('/api/google/oauth/login')
 def api_google_oauth_login():
     """Redirect the browser to Google's consent screen (web flow + PKCE)."""
@@ -479,7 +487,7 @@ def api_google_oauth_login():
     session['google_oauth_state'] = state
     session['google_oauth_verifier'] = verifier
 
-    redirect_uri = request.host_url.rstrip('/') + '/api/google/oauth/callback'
+    redirect_uri = _google_redirect_uri()
     return redirect(google_oauth.build_auth_url(client_id, redirect_uri, state, challenge))
 
 
@@ -504,7 +512,7 @@ def api_google_oauth_callback():
     if not code or not state or not expected_state or state != expected_state or not verifier:
         return jsonify({"error": "Invalid OAuth state"}), 400
 
-    redirect_uri = request.host_url.rstrip('/') + '/api/google/oauth/callback'
+    redirect_uri = _google_redirect_uri()
     try:
         tokens = google_oauth.exchange_code(client_id, client_secret, code, redirect_uri, verifier)
     except Exception as e:
@@ -519,7 +527,6 @@ def api_google_oauth_callback():
         return redirect('/?google_auth=failed')
     sid = _session_id()
     GOOGLE_SESSIONS[sid] = {
-        "adc": google_oauth.build_adc(client_id, client_secret, tokens['refresh_token']),
         "email": email,
         "sub": subject,
         "last_seen": time.time()
@@ -541,14 +548,13 @@ def api_auto_retest_get():
     """Return shared monitor settings and attribution for all PRs."""
     try:
         state = get_auto_retest_state(db_path=app.config.get('DB_PATH'), include_subjects=True)
-        subject = (get_session_google() or {}).get('sub')
         if server_monitors_enabled():
             work = MonitorWork(app.config.get("DB_PATH") or DB_PATH)
             issues, pending_retests = work.analysis_issues(), work.retest_issues()
             for key, record in state.items():
                 record["ai_task_issue"] = issues.get(key)
                 record["retest_issue"] = "Check PR comments" if key in pending_retests else None
-        return jsonify({key: public_monitor_record(record, subject) for key, record in state.items()})
+        return jsonify({key: public_monitor_record(record) for key, record in state.items()})
     except Exception as e:
         return jsonify({"error": f"Internal server error: {str(e)}"}), 500
 
@@ -593,7 +599,7 @@ def api_auto_retest_set():
             actor=current_actor(), reason=reason.strip() if isinstance(reason, str) else None,
             subject=subject,
         )
-        return jsonify(success=True, state=public_monitor_record(state, subject))
+        return jsonify(success=True, state=public_monitor_record(state))
     except RuntimeError:
         app.logger.exception("Failed to save monitor settings")
         return jsonify({"error": "Could not save monitor settings"}), 500

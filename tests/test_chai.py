@@ -101,28 +101,6 @@ def test_dashboard_settings_and_analysis_use_only_requesters_token(tmp_path, mon
         assert browser.get("/api/chai/token").get_json()["connected"] is False
 
 
-def test_unattended_claim_in_browser_cannot_use_another_owners_token(tmp_path, monkeypatch):
-    from pr_ci_dashboard.api import chai_settings
-    from pr_ci_dashboard.utils.chai import ChaiAuthError
-    from pr_ci_dashboard.utils.db import set_auto_retest_state
-
-    path = tmp_path / "dashboard.db"
-    init_db(str(path))
-    store = ChaiTokens(path, Fernet.generate_key().decode())
-    store.put("owner-sub", "owner-token")
-    store.put("other-sub", "other-token")
-    set_auto_retest_state("o/r/1", ai_enabled=True, db_path=path,
-                          actor="owner@example.test", subject="owner-sub")
-    monkeypatch.setattr(chai_settings, "token_store", lambda _: store)
-    monkeypatch.setenv("CHAI_MCP_ENDPOINT", "https://chai.example.test/mcp")
-    data = {"repo": "o/r", "automatic": True}
-    monkeypatch.setattr(chai_settings, "google_subject", lambda: "other-sub")
-    with pytest.raises(ChaiAuthError):
-        chai_settings.user_client(data, 1, path)
-    monkeypatch.setattr(chai_settings, "google_subject", lambda: "owner-sub")
-    assert chai_settings.user_client(data, 1, path)[0].token == "owner-token"
-
-
 def test_chai_distinguishes_http_and_rpc_credential_rejection(monkeypatch):
     from types import SimpleNamespace
     from pr_ci_dashboard.utils.chai import ChaiAuthError

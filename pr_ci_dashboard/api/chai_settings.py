@@ -9,7 +9,7 @@ from flask import Blueprint, current_app, jsonify, request
 from ..utils import session_store
 from ..utils.chai import ChaiAuthError, ChaiClient, ChaiError
 from ..utils.chai_tokens import ChaiTokens
-from ..utils.db import DB_PATH, get_auto_retest_state
+from ..utils.db import DB_PATH
 
 
 chai_bp = Blueprint("chai", __name__)
@@ -32,38 +32,23 @@ def google_subject():
     return (session_store.get_session_google() or {}).get("sub")
 
 
-def user_client(data, pr_number, db_path):
+def user_client(db_path):
     subject = google_subject()
     if not subject:
         raise ChaiAuthError("Sign in with Google to use Chai")
-    store = token_store(db_path)
-    token, ciphertext = store.snapshot(subject)
-    on_rejection = None
-    if data.get("automatic"):
-        key = f"{data['repo']}/{pr_number}"
-        settings = get_auto_retest_state(db_path, include_subjects=True).get(key, {})
-        # During the browser transition, only the initiating user's session may run automation.
-        if not settings.get("ai_enabled") or settings.get("ai_enabled_subject") != subject:
-            raise ChaiAuthError("Automatic analysis can only run for the teammate who enabled it")
-        if settings.get("ai_needs_reconnect"):
-            raise ChaiAuthError("Reconnect your Chai token in Settings")
-
-        def on_rejection():
-            store.pause_analysis(key, subject, ciphertext, enabled_at=settings["ai_enabled_at"])
-
+    try:
+        token = token_store(db_path).get(subject)
+    except sqlite3.Error:
+        raise ChaiError("Chai credential storage is unavailable") from None
     if not token:
-        if on_rejection:
-            on_rejection()
         raise ChaiAuthError("Connect your personal Chai token in Settings")
-    return ChaiClient(os.environ["CHAI_MCP_ENDPOINT"], token), on_rejection
+    return ChaiClient(os.environ["CHAI_MCP_ENDPOINT"], token)
 
 
-def public_monitor_record(record, subject):
-    owner = record.pop("ai_enabled_subject", None)
+def public_monitor_record(record):
+    record.pop("ai_enabled_subject", None)
     record.pop("ai_paused_at", None)
-    if chai_enabled():
-        record["ai_can_run_here"] = bool(subject and owner == subject and not record["ai_needs_reconnect"])
-    else:
+    if not chai_enabled():
         record.pop("ai_needs_reconnect", None)
     return record
 

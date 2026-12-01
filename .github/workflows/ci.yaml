@@ -4,8 +4,6 @@
 # Image publishing requires repository secrets (Settings -> Secrets and
 # variables -> Actions):
 #   QUAY_USERNAME / QUAY_PASSWORD  - quay.io robot or user credentials
-#   CI_REGISTRY_USERNAME / CI_REGISTRY_TOKEN (optional) - credentials for
-#     registry.ci.openshift.org, needed to pull the Containerfile base image.
 # Without the quay secrets the build job skips cleanly, so this workflow is
 # safe to merge before any secrets exist.
 
@@ -70,18 +68,6 @@ jobs:
           QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
           QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
         run: printf '%s' "$QUAY_PASSWORD" | podman login --username "$QUAY_USERNAME" --password-stdin quay.io
-
-      - name: Log in to registry.ci.openshift.org (base image)
-        if: steps.creds.outputs.have == 'true'
-        env:
-          CI_REGISTRY_USERNAME: ${{ secrets.CI_REGISTRY_USERNAME }}
-          CI_REGISTRY_TOKEN: ${{ secrets.CI_REGISTRY_TOKEN }}
-        run: |
-          if [ -n "$CI_REGISTRY_TOKEN" ]; then
-            printf '%s' "$CI_REGISTRY_TOKEN" | podman login --username "${CI_REGISTRY_USERNAME:-unused}" --password-stdin registry.ci.openshift.org
-          else
-            echo "::notice::CI_REGISTRY_TOKEN not configured; base image pull will fail unless it is public/cached"
-          fi
 
       - name: Build image
         if: steps.creds.outputs.have == 'true'

@@ -23,12 +23,9 @@ test('switch labels distinguish default, legacy, and explicit attribution', () =
     assert.equal(switchStatus('AI permafail', false, 'Alex'), 'AI permafail · Off · Alex');
 });
 
-test('disabling retest preserves the failure-limit badges', () => {
-    const {shouldResetRetestLimits} = require('../pr_ci_dashboard/static/monitor-settings.js');
-    const active = {enabled: true, ai_enabled: false, failure_threshold: 3};
-    const parked = {...active, enabled: false};
-    assert.equal(shouldResetRetestLimits(active, parked), false);
-    assert.equal(shouldResetRetestLimits(parked, active), true);
-    assert.equal(shouldResetRetestLimits(active, {...active, ai_enabled: true}), true);
-    assert.equal(shouldResetRetestLimits(parked, {...parked, failure_threshold: 5}), true);
+test('monitor shows recovery status with existing attribution', () => {
+    const {monitorSwitchStatus} = require('../pr_ci_dashboard/static/monitor-settings.js');
+    assert.equal(monitorSwitchStatus('AI permafail', 'ai_enabled', {
+        ai_enabled: true, ai_enabled_by: 'Alex', ai_needs_reconnect: true,
+    }), 'AI permafail · On · Alex · Needs reconnect');
 });
