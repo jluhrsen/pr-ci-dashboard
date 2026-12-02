@@ -1,5 +1,8 @@
 # Local container deployment (new machine bootstrap and redeploy loop)
 
+> Historical instructions for the pre-Chai dashboard. For a current build
+> and local container setup, see [Run the Quay container locally](../README.md#run-the-quay-container-locally).
+
 This guide is the canonical procedure for running the team container build of
 the dashboard on a workstation, and for redeploying it after a code change. It
 assumes a machine with nothing set up: no credentials, no container, no local

@@ -18,7 +18,7 @@ def client(tmp_path):
     with app.test_client() as client:
         yield client
 
-def test_analyze_endpoint_triggers_analysis(client, tmp_path):
+def test_analyze_endpoint_triggers_analysis(client, tmp_path, mock_chai_analysis):
     """Test POST /api/jobs/analyze triggers AI analysis and caches result"""
     request_data = {
         "pr": "openshift/ovn-kubernetes#1234",
@@ -42,7 +42,7 @@ def test_analyze_endpoint_triggers_analysis(client, tmp_path):
         "common_tests": ["TestA"]
     }
 
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail', return_value=mock_analysis):
+    with mock_chai_analysis(mock_analysis):
         response = client.post(
             '/api/jobs/analyze',
             data=json.dumps(request_data),
@@ -59,85 +59,6 @@ def test_analyze_endpoint_triggers_analysis(client, tmp_path):
     cached = get_permafail_status(request_data["job_urls"], db_path=str(tmp_path / "test.db"))
     assert len(cached) == 3  # All 3 URLs should be cached
     assert cached[request_data["job_urls"][0]]["permafail"] is True
-
-
-def test_analyze_endpoint_normalizes_is_permafail_result(client, tmp_path):
-    """Test POST /api/jobs/analyze normalizes analyzer is_permafail output"""
-    request_data = {
-        "pr": "openshift/ovn-kubernetes#3243",
-        "repo": "openshift/ovn-kubernetes",
-        "job_name": "e2e-aws-ovn",
-        "job_urls": [
-            "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/1",
-            "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/2",
-            "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/3"
-        ]
-    }
-
-    mock_analysis = {
-        "is_permafail": True,
-        "reason": "3/3 runs share common test failures",
-        "signatures": [{}, {}, {}]
-    }
-
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail', return_value=mock_analysis):
-        response = client.post(
-            '/api/jobs/analyze',
-            data=json.dumps(request_data),
-            content_type='application/json'
-        )
-
-    assert response.status_code == 200
-    data = json.loads(response.data)
-    assert data["permafail"] is True
-    assert data["reason"] == "3/3 runs share common test failures"
-
-    from pr_ci_dashboard.utils.db import get_permafail_status
-    cached = get_permafail_status(request_data["job_urls"], db_path=str(tmp_path / "test.db"))
-    assert cached[request_data["job_urls"][0]]["permafail"] is True
-
-
-def test_analyze_endpoint_normalizes_verdict_permafail_result(client, tmp_path):
-    """Test POST /api/jobs/analyze normalizes analyzer verdict output"""
-    request_data = {
-        "pr": "openshift/ovn-kubernetes#3243",
-        "repo": "openshift/ovn-kubernetes",
-        "job_name": "e2e-aws-ovn-local-gateway",
-        "job_urls": [
-            "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/1",
-            "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/2",
-            "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/3"
-        ]
-    }
-
-    mock_analysis = {
-        "permafail": False,
-        "verdict": "PERMAFAIL",
-        "confidence": 1.0,
-        "matching_runs": 3,
-        "comparable_runs": 3,
-        "failure_type": "test_failure",
-        "all_common_tests": ["TestA"],
-        "signatures": [{}, {}, {}]
-    }
-
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail', return_value=mock_analysis):
-        response = client.post(
-            '/api/jobs/analyze',
-            data=json.dumps(request_data),
-            content_type='application/json'
-        )
-
-    assert response.status_code == 200
-    data = json.loads(response.data)
-    assert data["permafail"] is True
-    assert "PERMAFAIL" in data["reason"]
-    assert "3/3" in data["reason"]
-
-    from pr_ci_dashboard.utils.db import get_permafail_status
-    cached = get_permafail_status(request_data["job_urls"], db_path=str(tmp_path / "test.db"))
-    assert cached[request_data["job_urls"][0]]["permafail"] is True
-    assert "PERMAFAIL" in cached[request_data["job_urls"][0]]["reason"]
 
 
 def test_analyze_endpoint_invalid_json(client):
@@ -237,7 +158,7 @@ def test_analyze_endpoint_invalid_pr_format(client):
     assert "error" in data
     assert "Invalid PR number" in data["error"]
 
-def test_analyze_endpoint_database_failure(client, tmp_path):
+def test_analyze_endpoint_database_failure(client, tmp_path, mock_chai_analysis):
     """Test endpoint handles database storage failure"""
     request_data = {
         "pr": "openshift/ovn-kubernetes#1234",
@@ -253,22 +174,20 @@ def test_analyze_endpoint_database_failure(client, tmp_path):
     mock_analysis = {
         "permafail": True,
         "reason": "TestA failed",
-        "signatures": [],
+        "signatures": [{}, {}, {}],
         "common_tests": ["TestA"]
     }
 
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail', return_value=mock_analysis), \
-         patch('pr_ci_dashboard.api.analysis.store_analysis', side_effect=Exception("DB write failed")):
+    with mock_chai_analysis(mock_analysis), \
+         patch('pr_ci_dashboard.api.analysis.store_analysis', side_effect=RuntimeError("DB write failed")):
         response = client.post(
             '/api/jobs/analyze',
             data=json.dumps(request_data),
             content_type='application/json'
         )
 
-    assert response.status_code == 500
-    data = json.loads(response.data)
-    assert "error" in data
-    assert "Internal server error" in data["error"]
+    assert response.status_code == 502
+    assert response.get_json()["error"] == "Could not save the Chai result"
 
 def test_override_endpoint_clears_permafail(client, tmp_path):
     """Test POST /api/jobs/override clears permafail flag"""
@@ -374,9 +293,7 @@ def test_override_endpoint_database_failure(client):
         )
 
     assert response.status_code == 500
-    data = json.loads(response.data)
-    assert "error" in data
-    assert "Internal server error" in data["error"]
+    assert "Internal server error" in response.get_json()["error"]
 
 
 def test_status_endpoint_missing_job_urls(client):
@@ -409,9 +326,7 @@ def test_status_endpoint_database_failure(client):
         )
 
     assert response.status_code == 500
-    data = json.loads(response.data)
-    assert "error" in data
-    assert "Internal server error" in data["error"]
+    assert "Internal server error" in response.get_json()["error"]
 
 
 def test_pr_permafails_endpoint_returns_grouped_jobs(client):

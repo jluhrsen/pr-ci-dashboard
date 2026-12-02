@@ -101,9 +101,8 @@ def test_retest_error_audited(client, mock_pr_state_open):
     assert entries[0]['result'] == 'error: auth_failed'
 
 
-def test_analyze_audited(client):
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail',
-               return_value={"permafail": True, "reason": "same test"}):
+def test_analyze_audited(client, mock_chai_analysis):
+    with mock_chai_analysis({"permafail": True, "reason": "same test"}):
         client.post('/api/jobs/analyze', json=ANALYZE_BODY)
     entries = client.get('/api/audit').get_json()
     assert entries[0]['action'] == 'analyze'
@@ -126,9 +125,8 @@ def test_retest_rate_limited(client, mock_pr_state_open):
     assert 'Rate limit' in response.get_json()['error']
 
 
-def test_analyze_rate_limited(client):
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail',
-               return_value={"permafail": False, "reason": "x"}):
+def test_analyze_rate_limited(client, mock_chai_analysis):
+    with mock_chai_analysis({"permafail": False, "reason": "x"}):
         for _ in range(4):
             assert client.post('/api/jobs/analyze', json=ANALYZE_BODY).status_code == 200
         response = client.post('/api/jobs/analyze', json=ANALYZE_BODY)

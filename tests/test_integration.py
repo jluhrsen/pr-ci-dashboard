@@ -21,7 +21,7 @@ def client(tmp_path):
         yield client
 
 
-def test_full_permafail_workflow(client, tmp_path):
+def test_full_permafail_workflow(client, tmp_path, mock_chai_analysis):
     """Test complete workflow: analyze → detect permafail → check status → override → verify override"""
 
     # Mock AI analysis to return permafail result
@@ -36,7 +36,7 @@ def test_full_permafail_workflow(client, tmp_path):
         "common_tests": ["TestNetworkPolicy/Baseline"]
     }
 
-    with patch('pr_ci_dashboard.api.analysis.analyze_permafail', return_value=mock_analysis):
+    with mock_chai_analysis(mock_analysis):
         # Step 1: Trigger analysis via POST /api/jobs/analyze
         job_urls = [
             "https://prow.ci.openshift.org/view/gs/test-platform-results/pr-logs/1",

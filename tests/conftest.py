@@ -19,3 +19,26 @@ def mock_pr_state_open():
                return_value={"state": "OPEN"}):
         yield
     rate_limit.reset()
+
+
+@pytest.fixture
+def mock_chai_analysis(monkeypatch):
+    """Supply a Chai stream without a live endpoint or credential."""
+    from contextlib import contextmanager
+    from unittest.mock import patch
+
+    monkeypatch.setenv("CHAI_MCP_ENDPOINT", "https://chai.example.test/mcp")
+    monkeypatch.setattr("pr_ci_dashboard.api.analysis.user_client", lambda _: object())
+
+    @contextmanager
+    def result(payload):
+        def stream(_client, data):
+            response = {
+                "common_tests": [], "signatures": [{} for _ in data["job_urls"]], **payload,
+            }
+            yield {"type": "result", "data": response}
+
+        with patch("pr_ci_dashboard.api.analysis.stream_analysis", side_effect=stream) as mock:
+            yield mock
+
+    return result

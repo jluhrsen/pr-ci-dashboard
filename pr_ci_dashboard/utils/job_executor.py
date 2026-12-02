@@ -24,16 +24,16 @@ def get_pr_state(repo: str, pr_number: int, token: str = None) -> dict:
         result = subprocess.run(
             ["gh", "pr", "view", str(pr_number),
              "--repo", repo,
-             "--json", "state",
-             "--jq", ".state"],
+             "--json", "state,headRefOid",
+             "--jq", '[.state,.headRefOid] | @tsv'],
             capture_output=True,
             text=True,
             timeout=5,
             env=_gh_env(token)
         )
-        state = result.stdout.strip()
+        state, _, head = result.stdout.strip().partition("\t")
         if result.returncode == 0 and state in ("OPEN", "CLOSED", "MERGED"):
-            return {"state": state}
+            return {"state": state, "head_sha": head} if head else {"state": state}
         return {"state": "UNKNOWN"}
     except Exception:
         return {"state": "UNKNOWN"}

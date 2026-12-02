@@ -34,7 +34,7 @@ def _sign_in(client):
     client.get('/api/google/oauth/login')
     with client.session_transaction() as sess:
         state = sess['google_oauth_state']
-    claims = {'email': 'user@redhat.com', 'iss': 'https://accounts.google.com',
+    claims = {'email': 'user@redhat.com', 'sub': 'test-subject', 'iss': 'https://accounts.google.com',
               'aud': 'cid', 'exp': time.time() + 3600}
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
     with patch.object(google_oauth, 'exchange_code', return_value={

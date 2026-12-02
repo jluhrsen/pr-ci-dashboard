@@ -5,8 +5,6 @@
 - [`../README.md`](../README.md) — supported quick start, behavior, and
   configuration.
 - [`design.md`](design.md) — current architecture and runtime data flow.
-- [`local-deploy.md`](local-deploy.md) — new-machine bootstrap, credential
-  sources, container run command, and the redeploy loop.
 - [`multi-user-deployment.md`](multi-user-deployment.md) — current OAuth,
   GitHub App, secret, and shared-deployment model.
 
@@ -17,6 +15,7 @@ specific date. They are useful background, but paths, commands, status lists,
 and architecture claims in them may have been superseded:
 
 - [`2026-07-08-session-handoff.md`](2026-07-08-session-handoff.md)
+- [`local-deploy.md`](local-deploy.md) — pre-Chai local deployment.
 - [`plans/`](plans/)
 - [`specs/`](specs/)
 - [`superpowers/plans/`](superpowers/plans/)
