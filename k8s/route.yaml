@@ -1,0 +1,15 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: pr-ci-dashboard
+  annotations:
+    haproxy.router.openshift.io/timeout: 22m
+spec:
+  to:
+    kind: Service
+    name: pr-ci-dashboard
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

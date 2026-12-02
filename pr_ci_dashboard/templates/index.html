@@ -45,10 +45,21 @@
         <div id="google-connect" class="github-connect hidden">
             <a class="btn" id="google-signin-btn" href="/api/google/oauth/login">Sign in with Google</a>
             <div id="google-connected" class="github-connected hidden">
-                Analyzing as <strong id="google-email"></strong>
+                Signed in as <strong id="google-email"></strong>
                 <a href="#" id="google-disconnect-link">(sign out)</a>
             </div>
         </div>
+
+        <details id="chai-settings" class="hidden">
+            <summary>Chai settings</summary>
+            <p id="chai-token-status" role="status"></p>
+            <form id="chai-token-form">
+                <label for="chai-token">Personal Chai token</label>
+                <input id="chai-token" type="password" autocomplete="off" maxlength="8192" required>
+                <button type="submit" class="btn">Save token</button>
+                <button id="chai-token-remove" type="button" class="btn">Remove token</button>
+            </form>
+        </details>
 
         <div id="auto-retest-monitor" class="auto-retest-monitor">
             <h3>🔄 Auto-Retest Monitor</h3>
@@ -87,13 +98,14 @@
     <div id="terminalModal" class="terminal-modal" style="display: none;">
         <div class="terminal-content">
             <div class="terminal-header">
-                <span>Claude CLI Analysis</span>
+                <span>Permafail analysis</span>
                 <button class="terminal-close" id="terminalClose">&times;</button>
             </div>
             <div class="terminal-body" id="terminalBody"></div>
         </div>
     </div>
 
+    <script src="/static/monitor-settings.js"></script>
     <script src="/static/app.js"></script>
 </body>
 </html>

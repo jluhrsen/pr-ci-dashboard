@@ -72,36 +72,18 @@ non-command line of the comment. Actions are written to `audit_log`.
 
 ### Permafail analysis
 
-POST `/api/jobs/analyze` runs Claude Code in print mode. POST
-`/api/jobs/analyze-stream` streams Claude stdout/stderr as SSE. Both invoke the
-`/ci:detect-permafail` skill with 2–10 allowlisted Prow URLs.
-
-When a Google user is connected, their refresh token is represented as an
-authorized-user ADC document in a temporary mode-0600 file. The Claude
-subprocess receives that file through `GOOGLE_APPLICATION_CREDENTIALS`; the
-file is deleted when the process exits, times out, or the stream is abandoned.
-
-Results are stored per Prow URL in `job_analyses`. The streaming endpoint
-currently stores error results as well, which can make an inconclusive result
-look like a successful non-permafail verdict. The UI treats any non-overridden
-permafail URL as a permafail for that job. Known correctness and rendering
-problems are tracked in
-[issue #1](https://github.com/jluhrsen/pr-ci-dashboard/issues/1) and
-[issue #3](https://github.com/jluhrsen/pr-ci-dashboard/issues/3).
+The manual analysis endpoints submit Chai MCP tasks for two to ten Prow run
+URLs. The streaming endpoint sends progress as SSE. The backend validates
+structured results before caching signatures by Prow URL. Chai uses a personal
+token encrypted in SQLite and bound to the verified Google subject.
 
 ### Auto-retest
 
-The `auto_retest` table stores, by `owner/repo/PR-number`, the enabled flag,
-the AI permafail analysis switch (off by default), and the consecutive-failure
-limit that stops retesting (default 3, range 1–10). Every browser loads these
-rows and starts its own 30-second polling interval. State transitions,
-cooldowns, failure counters, and retest-limit marks live only in JavaScript
-memory.
-
-This means automation needs an open browser and is not coordinated between
-tabs or users. The design should move to a server-owned, idempotent coordinator
-before auto-retest is used broadly in a shared deployment; see
-[issue #2](https://github.com/jluhrsen/pr-ci-dashboard/issues/2).
+One scheduler thread in the Gunicorn worker evaluates enabled PRs. It batches
+retests by job type, checks the PR head and monitor settings, and reserves
+jobs before posting comments. Automatic Chai tasks persist their handles in
+SQLite and resume polling after restart. Inconclusive analysis does not
+authorize retest. The browser reads shared settings and job status.
 
 ## Backend modules
 
@@ -112,7 +94,8 @@ before auto-retest is used broadly in a shared deployment; see
 | `api/jobs.py` | Parallel e2e/payload discovery |
 | `api/retest.py` | Retest comment construction |
 | `api/analysis.py` | Analyze/cache/override/status endpoints |
-| `utils/ai_analyzer.py` | Claude process and streamed output |
+| `utils/chai.py` | HTTPS client and structured result validation |
+| `monitor_worker.py` | Server-side monitor and task recovery |
 | `utils/db.py` | SQLite schema and queries |
 | `utils/session_store.py` | In-memory OAuth sessions and TTL |
 | `utils/github_oauth.py` | GitHub device flow |
@@ -141,7 +124,8 @@ helpers' JSON output directly.
 | `POST /api/jobs/override` | Override a cached permafail |
 | `POST /api/jobs/delete-cache` | Remove cached results |
 | `GET /api/pr/.../permafails` | Cached permafails for one PR |
-| `GET/POST /api/auto-retest` | Read or change monitors, AI switch, failure limit |
+| `GET /api/auto-retest` | Read shared settings and both switches’ attribution |
+| `POST /api/auto-retest` | Patch any provided combination of retest, AI switch, and failure limit. Audit actual transitions only. |
 | `GET /api/audit` | Read recent audit entries |
 | `/api/github/oauth/*` | GitHub device-flow lifecycle |
 | `/api/google/oauth/*` | Google login lifecycle |
@@ -154,17 +138,18 @@ bind is tracked in
 
 ## State and concurrency
 
-SQLite contains three tables:
+SQLite stores the following application data:
 
 - `job_analyses(job_url primary key, ...)`;
-- `auto_retest(pr_key primary key, enabled, updated_at, ai_enabled, failure_threshold)`;
+- `auto_retest(pr_key primary key, enabled, updated_at, ai_enabled, failure_threshold, enabled_by, enabled_at, ai_enabled_by, ai_enabled_at)`;
 - `audit_log(id, timestamp, actor, action, target, result)`.
 
-GitHub tokens, Google ADC dictionaries, pending device flows, rate-limit
-events, and App token cache are process memory. Gunicorn therefore runs one
-`gthread` worker with 16 threads. The 600-second timeout accommodates Claude
-streams. Multiple workers or replicas would split session state and are not
-supported.
+- `chai_tokens` stores encrypted credentials per Google subject.
+- `monitor_analyses` and `monitor_retests` store task handles and dispatch claims.
+
+GitHub tokens, Google sign-in sessions, rate limits, and the App installation
+token cache remain in process memory. Gunicorn runs one threaded worker.
+SQLite persists on a ReadWriteOnce PVC.
 
 ## Trust boundaries
 
@@ -175,26 +160,21 @@ supported.
 - Subprocesses use argument arrays rather than `shell=True`.
 - App private keys and OAuth client secrets are runtime inputs.
 - OAuth session tokens are memory-only.
-- Google user ADC files should live on RAM-backed `/tmp` in the container.
+- The Fernet key ring is mounted separately from the database.
 - Retest and analysis endpoints are rate-limited per session.
 
 Important current limitations:
 
 - local mode binds to all interfaces and can expose ambient credentials (#8);
-- analysis output is not safely escaped in one modal (#1);
-- browser-owned automation is not idempotent across users (#2);
 - rate limits are process/session local, not a distributed abuse control;
-- there is no TLS, Route, Ingress, or application role model in the repo.
+- teammates share the same dashboard permissions.
 
 ## Deployment shape
 
-The Containerfile installs the Python package, `gh`, Claude Code, `jq`, and the
-analyzer plugin. It runs as UID 1001/GID 0 and stores data under `/data`.
-
-The Kubernetes resources describe a single replica with a ReadWriteOnce PVC,
-`Recreate` strategy, ClusterIP service, and liveness/readiness probes.
-They currently require site-specific correction before deployment; see
-[issue #5](https://github.com/jluhrsen/pr-ci-dashboard/issues/5).
+The UBI 9 image runs as non-root and keeps SQLite under `/data`. The
+OpenShift manifests define one replica with `Recreate` strategy, a PVC,
+a ClusterIP Service, an HTTPS Route, and health probes. The Route timeout
+allows long manual analyses. See the [deployment guide](multi-user-deployment.md).
 
 ## Verification
 
@@ -203,6 +183,7 @@ The repository's CI runs:
 ```bash
 python -m pytest tests/ -v
 node --check pr_ci_dashboard/static/app.js
+node --test tests/monitor-settings.test.cjs
 ```
 
 Local shell syntax can be checked with:

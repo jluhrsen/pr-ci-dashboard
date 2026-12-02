@@ -32,7 +32,8 @@ def get_pr_jobs(owner: str, repo: str, pr_number: int, token: str = None) -> dic
             "owner": owner,
             "repo": repo,
             "number": pr_number,
-            "state": state_result.get("state", "UNKNOWN")
+            "state": state_result.get("state", "UNKNOWN"),
+            "head_sha": state_result.get("head_sha")
         },
         "e2e": e2e_result,
         "payload": payload_result

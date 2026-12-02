@@ -64,7 +64,7 @@ def test_bot_post_attributes_google_user(client, monkeypatch, mock_pr_state_open
     with client.session_transaction() as sess:
         sess['sid'] = 'test-sid'
     import time
-    GOOGLE_SESSIONS['test-sid'] = {"adc": {}, "email": "jluhrsen@redhat.com",
+    GOOGLE_SESSIONS['test-sid'] = {"sub": "test-subject", "email": "jluhrsen@redhat.com",
                                    "last_seen": time.time()}
 
     with patch.object(github_app, 'get_bot_token', return_value='ghs_bot'), \

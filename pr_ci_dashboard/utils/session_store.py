@@ -20,8 +20,7 @@ GITHUB_SESSIONS = {}
 # sid -> {"device_code": str, "interval": int, "expires_at": float} while
 # a GitHub device flow is pending
 PENDING_DEVICE_FLOWS = {}
-# sid -> {"adc": dict, "email": str, "last_seen": float} once signed in
-# with Google (adc is an authorized_user credentials dict for Vertex)
+# sid -> {"sub": str, "email": str, "last_seen": float} once signed in with Google
 GOOGLE_SESSIONS = {}
 
 SESSION_TTL = int(os.environ.get(
@@ -64,7 +63,7 @@ def get_session_github():
 
 
 def get_session_google():
-    """Return {"adc", "email"} for the current session, or None."""
+    """Return {"sub", "email"} for the current session, or None."""
     return _get_current(GOOGLE_SESSIONS)
 
 

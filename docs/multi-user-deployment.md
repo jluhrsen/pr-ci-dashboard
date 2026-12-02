@@ -1,215 +1,72 @@
-# Multi-user deployment and authentication
+# Deploy Flake Buster on OpenShift
 
-This guide describes the multi-user features implemented in `main`. The
-checked-in Kubernetes manifests are not yet a turnkey install; see
-[issue #5](https://github.com/jluhrsen/pr-ci-dashboard/issues/5).
+The manifests use one pod, one Gunicorn worker, and a ReadWriteOnce PVC.
+The pod owns automation and keeps SQLite under `/data`. The Route terminates
+TLS, redirects HTTP, and gives long-running manual analyses time to finish.
+OpenShift assigns the pod user and volume group under the namespace SCC.
 
-## Supported topology
+## Configure access
 
-The current shared topology is one pod and one gunicorn worker:
+- Use a Google OAuth web client with the exact HTTPS Route URL followed by
+  `/api/google/oauth/callback` as an authorized redirect URI. Provide its
+  client secret as `GOOGLE_OAUTH_CLIENT_SECRET` in the `google-oauth` Secret.
+  The image includes the team client ID and restricts Google sign-in to
+  `redhat.com`. The app requests only `openid email`.
+- Mount the GitHub App installation private key as `private-key.pem` in the
+  `github-app` Secret. The installation must read the monitored repos and post
+  retest comments. Manual requests may use a teammate’s connected GitHub
+  account. Unattended requests use the App.
+- In the `dashboard-chai` Secret, provide a stable Flask signing key
+  `cookie-key` and a separate Fernet key ring `token-keys`. Use a single
+  Fernet key initially. Keep the Secret and PVC independently protected
+  and backed up. The signing key does not persist Google login sessions.
+- Create a `dashboard-config` ConfigMap with `GOOGLE_OAUTH_REDIRECT_URI`
+  and `CHAI_MCP_ENDPOINT`. The latter is the HTTPS MCP endpoint for the
+  approved Chai persona. Check connectivity and trusted TLS from the target
+  namespace.
 
-```text
-browser sessions
-  ├─ signed Flask cookie -> in-memory GitHub token
-  ├─ signed Flask cookie -> in-memory Google ADC
-  └─ CSRF token
-          |
-          v
-one Flask/gunicorn process
-  ├─ gh / GitHub App calls
-  ├─ Claude subprocesses
-  └─ SQLite on a ReadWriteOnce volume
+## Deploy a CI-published image
+
+Apply the storage, service and Route from the target namespace.
+
+```sh
+oc apply -f k8s/pvc.yaml -f k8s/service.yaml -f k8s/route.yaml
+oc get route pr-ci-dashboard
 ```
 
-Do not scale beyond one process/replica. OAuth sessions and rate limits are
-in memory, and SQLite plus the browser-owned auto-retest design are not a
-multi-replica coordination mechanism.
+Set `IMAGE` to the Quay image using the published 12-character commit tag.
+Apply the Deployment with that version substituted for the placeholder.
 
-## Secret model
-
-Public identifiers may be set in the image or deployment:
-
-- GitHub OAuth client ID;
-- Google OAuth client ID;
-- GitHub App ID;
-- OAuth hosted-domain restriction;
-- expected secret mount paths.
-
-Secrets must be provided only at runtime:
-
-- `GOOGLE_OAUTH_CLIENT_SECRET`;
-- GitHub App PEM private key;
-- optional service-account ADC or `GH_TOKEN`;
-- `DASHBOARD_SECRET_KEY` for stable signed cookies.
-
-The checked-in Containerfile bakes the maintainer's public client/App IDs and
-the `redhat.com` restriction. Build a differently configured image or override
-the environment for another organization.
-
-## GitHub identities
-
-### Per-user device flow
-
-Set `GITHUB_OAUTH_CLIENT_ID` to an OAuth App with Device Flow enabled. No client
-secret or callback URL is required.
-
-With `DASHBOARD_REQUIRE_GITHUB=1`, search, job discovery, and retest endpoints
-return 401 until the user connects. The access token is stored only in process
-memory and is removed on disconnect, idle expiry, or restart.
-
-The requested scope is `public_repo`. Private-repository support would require
-a different scope and an explicit security review.
-
-### GitHub App bot fallback
-
-Set:
-
-```text
-GITHUB_APP_ID=<public-app-id>
-GITHUB_APP_PRIVATE_KEY_FILE=/secrets/github-app/private-key.pem
-GITHUB_APP_ORG=openshift
+```sh
+IMAGE=quay.io/jluhrsen/pr-ci-dashboard:REPLACE_WITH_SHA12
+oc set image --local -f k8s/deployment.yaml dashboard="$IMAGE" -o yaml | oc apply -f -
+oc rollout status deployment/pr-ci-dashboard
 ```
 
-When the file exists, the server signs a short-lived JWT with `openssl`, finds
-the organization installation, and caches an installation token until five
-minutes before expiry.
+Verify Route sign-in, Chai connectivity, GitHub App permissions, and PVC
+recovery using two team accounts and a test PR. Use the same PVC and key
+ring for upgrades. A restart requires signing in again and preserves
+monitor settings, saved Chai tokens, and automatic task handles.
 
-A connected user's token still has priority. If organization OAuth policy
-blocks that token, retest can fall back to the App and add human attribution
-to the comment. When no user is connected, App-posted comments use the best
-available audit actor (Google email or `anonymous`).
+## Monitor recovery
 
-Keep the host PEM mode 0600 and mount it read-only. Never bake it into an image.
+- Save, replace, or remove a personal token in **Chai settings**. A rejected
+  token pauses the owner’s automatic analysis and displays **Needs reconnect**.
+  A teammate can take ownership by toggling AI off and on.
+- **Check PR comments** indicates an uncertain automatic retest. Verify the
+  comment before manually retesting after the cooldown. A new observed run
+  reconciles the earlier dispatch.
+- **Check Chai task status** indicates Chai may have accepted a request before
+  the pod saved its task handle. Check Chai before submitting again. **Retry
+  analysis manually** indicates a failed or expired task. A successful manual
+  analysis for the same run set lets the monitor resume.
 
-### Ambient fallback
+For key rotation, stop dashboard writes, add the new Fernet key first in the
+comma-separated ring, and run `ChaiTokens(db_path, key_ring).rotate()` using the
+deployment database and key ring. Verify decryption with the new key before
+retiring prior keys. The inline `CHAI_TOKEN_KEYS` setting is for local
+development.
 
-Without a connected user or configured App, subprocesses inherit ambient
-`GH_TOKEN`/`gh` authentication. This is suitable only for a trusted single-user
-process. The current server binds to all interfaces, so protect it with a
-firewall until
-[issue #8](https://github.com/jluhrsen/pr-ci-dashboard/issues/8) is fixed.
-
-## Google login for Vertex analysis
-
-Set:
-
-```text
-GOOGLE_OAUTH_CLIENT_ID=<web-client-id>
-GOOGLE_OAUTH_CLIENT_SECRET=<secret>
-GOOGLE_OAUTH_HOSTED_DOMAIN=redhat.com
-DASHBOARD_REQUIRE_LOGIN=1
-```
-
-Create a Google OAuth web client and register the exact URL users browse:
-
-```text
-http://127.0.0.1:5000/api/google/oauth/callback
-```
-
-Host, port, scheme, and `localhost` versus `127.0.0.1` must match exactly.
-Register every supported access URL. Use HTTPS and
-`DASHBOARD_SECURE_COOKIES=1` for any routed shared deployment.
-
-The flow uses authorization code + PKCE and requests OpenID email plus
-`cloud-platform`. The server enforces issuer, audience, expiration, and the
-configured Workspace `hd` claim before creating a session.
-
-The refresh token remains in process memory. For each analysis, the server
-writes an authorized-user ADC file, passes its path only to the Claude
-subprocess, and deletes it afterward. Mount `/tmp` as a memory-backed volume.
-
-Without a connected Google session, Claude inherits pod-level credentials.
-Set `DASHBOARD_REQUIRE_LOGIN=1` when that fallback should not be available to
-anonymous users.
-
-## Application session settings
-
-- Set a long random `DASHBOARD_SECRET_KEY` in the deployment. A random key is
-  generated otherwise, invalidating cookies on every restart.
-- `DASHBOARD_SESSION_TTL_SECONDS` defaults to 28,800 seconds (eight hours).
-- Set `DASHBOARD_SECURE_COOKIES=1` only when the browser uses HTTPS.
-- Cookies are HttpOnly and SameSite=Lax.
-- State-changing API calls require a session-bound `X-CSRF-Token`.
-
-CSRF is defense against cross-site browser requests, not authorization. A
-direct client that can reach an ungated server can obtain its own token.
-
-## Example Podman shape
-
-Prepare an environment file containing only runtime values:
-
-```bash
-printf 'GOOGLE_OAUTH_CLIENT_SECRET=<secret>\nANTHROPIC_VERTEX_PROJECT_ID=<project>\nDASHBOARD_SECRET_KEY=<random-secret>\n' > ~/.config/fb.env
-chmod 600 ~/.config/fb.env
-```
-
-Optionally create the App key secret:
-
-```bash
-podman secret create fb-github-app-key ~/.config/fb-bot-key.pem
-```
-
-Run:
-
-```bash
-podman run -d --name flake-buster \
-  -p 127.0.0.1:5000:5000 \
-  --env-file ~/.config/fb.env \
-  -v fb-data:/data \
-  --secret source=fb-github-app-key,type=mount,target=/secrets/github-app/private-key.pem,uid=1001,gid=0,mode=0400 \
-  quay.io/jluhrsen/pr-ci-dashboard:latest
-```
-
-Omit the `--secret` option if users must connect GitHub individually.
-
-## Kubernetes/OpenShift requirements
-
-A productionized overlay should provide:
-
-- one replica and one worker;
-- persistent `/data`;
-- memory-backed `/tmp`;
-- stable `DASHBOARD_SECRET_KEY`;
-- Google client secret and, optionally, App key as Secrets;
-- organization-specific Vertex project/model configuration;
-- HTTPS Route/Ingress plus secure cookies;
-- NetworkPolicy and an explicit ingress allowlist;
-- an image pinned by immutable tag or digest;
-- platform-appropriate PVC ownership (`fsGroup: 0` is not accepted by
-  OpenShift restricted SCC).
-
-The App key and Google client secret should be independently rotatable.
-Restarting the pod after rotation clears all in-memory user sessions.
-
-## Operational limitations
-
-- Auto-retest state is shared, but each browser executes it independently.
-  Multiple tabs/users can post duplicates, and monitoring stops when browsers
-  close. See [issue #2](https://github.com/jluhrsen/pr-ci-dashboard/issues/2).
-- One process is a scalability and availability limit.
-- There is no role distinction: every authenticated user can retest, analyze,
-  change monitor state, override cached verdicts, and read the audit endpoint.
-- Rate limits are per in-memory session and can be bypassed by creating new
-  sessions.
-- OAuth tokens are intentionally lost at restart.
-- The repository does not include TLS, Route/Ingress, NetworkPolicy, backup,
-  or disaster-recovery resources.
-
-## Path to multiple replicas
-
-Before adding replicas:
-
-1. Move OAuth sessions and distributed rate limits to a shared store.
-2. Replace or redesign SQLite for concurrent writers and migrations.
-3. Move auto-retest to a server-side coordinator with leases/idempotency.
-4. Add role-based authorization for mutations and audit access.
-5. Add shared caching/request coalescing for PR job discovery.
-6. Define database backup, retention, and secret-rotation procedures.
-
-Relevant tracking issues:
-
-- [#2 — duplicate-safe server-side auto-retest](https://github.com/jluhrsen/pr-ci-dashboard/issues/2)
-- [#5 — deployable Kubernetes/OpenShift manifests](https://github.com/jluhrsen/pr-ci-dashboard/issues/5)
-- [#6 — bounded and cached polling](https://github.com/jluhrsen/pr-ci-dashboard/issues/6)
-- [#7 — reproducible production builds](https://github.com/jluhrsen/pr-ci-dashboard/issues/7)
-- [#8 — safe local bind defaults](https://github.com/jluhrsen/pr-ci-dashboard/issues/8)
+For local development, the server can run without the Chai endpoint and GitHub
+App. Chai analysis requires sign-in and token settings. Pod monitoring requires
+Gunicorn and `DASHBOARD_SERVER_MONITORS=1`.

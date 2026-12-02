@@ -57,3 +57,11 @@ def test_healthz_incomplete_schema(client, tmp_path):
     response = client.get('/healthz')
     assert response.status_code == 503
     assert 'schema' in response.get_json()['error']
+
+
+def test_healthz_rejects_a_missing_monitor_table(client):
+    import sqlite3
+
+    with sqlite3.connect(app.config["DB_PATH"]) as conn:
+        conn.execute("DROP TABLE monitor_analyses")
+    assert client.get("/healthz").status_code == 503
