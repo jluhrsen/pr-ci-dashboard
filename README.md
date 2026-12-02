@@ -4,7 +4,7 @@ Flake Buster is a Flask dashboard for finding open OpenShift pull requests,
 showing failed and running Prow jobs, and posting targeted retest comments.
 Chai Bot analyzes repeated failures for permafail patterns.
 
-![Flake Buster dashboard](screenshot.png)
+[Screenshot of the earlier local dashboard](screenshot.png)
 
 ## What it does
 
@@ -13,8 +13,7 @@ Chai Bot analyzes repeated failures for permafail patterns.
 - Shows consecutive failures with links to their Prow runs.
 - Posts `/test <job>` and `/payload-job <job>` comments.
 - Polls manually retested jobs until they start running.
-- Optionally auto-retests until a per-PR consecutive-failure limit, then stops
-  or runs AI permafail analysis, depending on a per-PR switch.
+- Supports server-side auto-retests and independent AI analysis settings for each PR.
 - Caches analysis results, auto-retest settings, and an audit trail in SQLite.
 - Supports local `gh` credentials, per-user GitHub/Google OAuth, and a GitHub
   App bot fallback.
@@ -44,7 +43,19 @@ pip install -e .
 pr-ci-dashboard
 ```
 
-Open <http://localhost:5000>.
+Open <http://localhost:5000>. With your existing GitHub CLI login, you can
+search for PRs, inspect Prow failures, and manually retest. A manual retest
+posts a real GitHub comment. Chai and automatic monitoring require the
+configuration below.
+
+For an isolated local test, give the dashboard a fresh SQLite database.
+
+```bash
+pr-ci-dashboard --db-path "$(mktemp -d)/dashboard.db"
+```
+
+After opening the page, search for `repo:openshift/ovn-kubernetes is:pr 3681`
+to inspect job data without requesting a retest.
 
 > Security: the current server listens on `0.0.0.0`, even for local runs, and
 > the default local mode uses your ambient `gh` credentials without an
@@ -80,9 +91,6 @@ The script checks prerequisites, downloads the current `main` branch into
 exit. Analysis cache and auto-retest settings are still persisted in
 `~/.local/share/pr-ci-dashboard/dashboard.db`.
 
-Process substitution keeps the terminal connected to the script so its
-optional plugin prompt works. A `curl | bash` pipeline does not.
-
 ## Permafail analysis
 
 Connect a personal token in **Chai settings** after signing in with Google.
@@ -90,13 +98,22 @@ Manual analysis uses the requester’s token. Automatic analysis uses the token
 of the teammate who enabled it. The dashboard uses the configured Chai persona
 and sends the selected Prow run URLs for analysis.
 
+To try a real analysis locally, configure a Google OAuth web client with
+`http://localhost:5000/api/google/oauth/callback` as an authorized redirect URI
+and supply its client ID and secret. Set `GOOGLE_OAUTH_HOSTED_DOMAIN=redhat.com`,
+`CHAI_MCP_ENDPOINT`, and a Fernet key in `CHAI_TOKEN_KEYS_FILE`. Start the
+dashboard on the registered host and port, sign in, then save your token
+in **Chai settings**. The workstation needs network access to Chai. The
+[deployment guide](docs/multi-user-deployment.md) describes those settings.
+
 ## Shared monitoring
 
 The PR card and sidebar show separate switches for automatic retests and AI
 permafail analysis. Each switch records who changed it. An untouched switch
 shows **Off · Default**. Any signed-in teammate can change either switch.
 
-The server worker checks monitored PRs. It batches retests by job type and
+With `DASHBOARD_SERVER_MONITORS=1` and a configured GitHub App, the Gunicorn
+worker checks monitored PRs. It batches retests by job type and
 stops at the configured failure limit unless a conclusive analysis or override
 allows another retest. SQLite preserves cooldowns and tracked automatic Chai
 tasks across restarts. AI analysis can stay enabled with retests off.
@@ -105,7 +122,16 @@ tasks across restarts. AI analysis can stay enabled with retests off.
 
 CI publishes `quay.io/jluhrsen/pr-ci-dashboard` with a 12-character commit tag
 on pushes to `main` when Quay credentials are configured. The image uses Red Hat
-UBI 9 and ships Python, GitHub CLI, and job discovery scripts.
+UBI 9 and ships Python, GitHub CLI, and job discovery scripts. When publishing
+is skipped, build the current checkout locally instead of relying on `latest`.
+
+```bash
+podman build -t localhost/pr-ci-dashboard:local .
+podman run --rm -p 127.0.0.1:5000:5000 localhost/pr-ci-dashboard:local
+```
+
+The local container exposes the dashboard and prompts you to connect GitHub.
+Check health at <http://localhost:5000/healthz>.
 
 See the [deployment guide](docs/multi-user-deployment.md) for the Route, required
 Secrets, and the single-pod SQLite deployment. Local runs support manual retests
@@ -159,7 +185,8 @@ pip install -e '.[dev]'
 pytest -q
 node --check pr_ci_dashboard/static/app.js
 node --test tests/monitor-settings.test.cjs
-bash -n run.sh pr_ci_dashboard/scripts/*.sh
+bash -n run.sh
+for script in pr_ci_dashboard/scripts/*.sh; do bash -n "$script" || break; done
 ```
 
 Python tests cover the API and worker. Node tests cover monitor payloads and labels.
@@ -172,7 +199,7 @@ pr_ci_dashboard/
   scripts/      packaged Bash job-discovery/retest helpers
   static/       vanilla JavaScript, CSS, and images
   templates/    Flask HTML template
-  utils/        auth, database, analyzer, validation, and execution helpers
+  utils/        auth, database, Chai, validation, and execution helpers
 k8s/            single-replica Kubernetes resources
 tests/          pytest suite
 ```
