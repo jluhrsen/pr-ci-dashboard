@@ -36,8 +36,8 @@ oc get route pr-ci-dashboard
 
 Set `IMAGE` to the Quay image using the published 12-character commit tag.
 Check that the tag exists before rolling out. A successful CI run can skip
-publishing when the Quay credentials are absent. For a local smoke test,
-follow the README’s Podman build instructions.
+publishing when the Quay credentials are absent. For a local test, follow
+the README’s [Quay and Podman instructions](../README.md#run-the-quay-container-locally).
 Apply the Deployment with that version substituted for the placeholder.
 
 ```sh

@@ -24,7 +24,64 @@ The default search is:
 is:pr is:open archived:false author:openshift-pr-manager[bot]
 ```
 
-## Local quick start
+## Run the Quay container locally
+
+Use Podman and the [published Quay image](https://quay.io/repository/jluhrsen/pr-ci-dashboard?tab=tags).
+Choose the 12-character tag for the main-branch commit you want to test.
+
+```bash
+image=quay.io/jluhrsen/pr-ci-dashboard:REPLACE_WITH_SHA12
+podman pull "$image"
+```
+
+The GitHub Actions publish job needs the `QUAY_USERNAME` and `QUAY_PASSWORD`
+repository secrets. If either is missing, CI can pass while the image stays
+unpublished and `latest` stays on an earlier build. A maintainer can restore
+write credentials and rerun the current main-branch CI workflow to publish it.
+
+You can also build the checked-out version on your workstation.
+
+```bash
+image=localhost/pr-ci-dashboard:local
+podman build -t "$image" .
+```
+
+### Configure sign-in and Chai
+
+Use a private Podman env file containing `GOOGLE_OAUTH_CLIENT_SECRET` and
+`CHAI_MCP_ENDPOINT`, the HTTPS URL of the Chai persona. The image includes
+the team Google client ID. Set `GOOGLE_OAUTH_CLIENT_ID` too if you use a
+different client. Register `http://localhost:5000/api/google/oauth/callback`
+with that OAuth client. If you choose a different host or port, register
+the corresponding callback and open that exact address in your browser.
+
+```bash
+install -d -m 700 ~/.config/flake-buster
+config=~/.config/flake-buster/dashboard.env
+touch "$config" && chmod 600 "$config"
+```
+
+Edit that file with the two values, one `NAME=value` per line. Create the
+Fernet encryption key once with OpenSSL and keep the secret for future runs
+that use the same database.
+
+```bash
+openssl rand -base64 32 | tr '+/' '-_' | podman secret create fb-chai-keys -
+opts=(--env-file "$config" -p 127.0.0.1:5000:5000 -v fb-chai-data:/data)
+opts+=(--secret fb-chai-keys,uid=1001,mode=0400 -e CHAI_TOKEN_KEYS_FILE=/run/secrets/fb-chai-keys)
+podman run -d --name flake-buster-chai "${opts[@]}" "$image"
+```
+
+Open <http://localhost:5000>, sign in with your Red Hat Google account, and
+connect GitHub. Paste your personal token in **Chai settings**. The container
+needs network access to the configured Chai endpoint. Confirm startup at
+<http://localhost:5000/healthz> and use **Analyze** on a failed job to try Chai.
+
+This setup uses a fresh volume so you can test alongside an existing
+dashboard. For unattended monitoring, also set `DASHBOARD_SERVER_MONITORS=1`
+and mount the [GitHub App key](docs/multi-user-deployment.md#configure-access).
+
+## Run from source
 
 Requirements:
 
@@ -98,13 +155,10 @@ Manual analysis uses the requester’s token. Automatic analysis uses the token
 of the teammate who enabled it. The dashboard uses the configured Chai persona
 and sends the selected Prow run URLs for analysis.
 
-To try a real analysis locally, configure a Google OAuth web client with
-`http://localhost:5000/api/google/oauth/callback` as an authorized redirect URI
-and supply its client ID and secret. Set `GOOGLE_OAUTH_HOSTED_DOMAIN=redhat.com`,
-`CHAI_MCP_ENDPOINT`, and a Fernet key in `CHAI_TOKEN_KEYS_FILE`. Start the
-dashboard on the registered host and port, sign in, then save your token
-in **Chai settings**. The workstation needs network access to Chai. The
-[deployment guide](docs/multi-user-deployment.md) describes those settings.
+The [local container setup](#configure-sign-in-and-chai) lists the values
+for sign-in and Chai. For a source run, export those variables, set
+`GOOGLE_OAUTH_HOSTED_DOMAIN=redhat.com`, and point `CHAI_TOKEN_KEYS_FILE`
+at a private file with the Fernet key.
 
 ## Shared monitoring
 
@@ -118,24 +172,11 @@ stops at the configured failure limit unless a conclusive analysis or override
 allows another retest. SQLite preserves cooldowns and tracked automatic Chai
 tasks across restarts. AI analysis can stay enabled with retests off.
 
-## Container and OpenShift
+## OpenShift deployment
 
-CI publishes `quay.io/jluhrsen/pr-ci-dashboard` with a 12-character commit tag
-on pushes to `main` when Quay credentials are configured. The image uses Red Hat
-UBI 9 and ships Python, GitHub CLI, and job discovery scripts. When publishing
-is skipped, build the current checkout locally instead of relying on `latest`.
-
-```bash
-podman build -t localhost/pr-ci-dashboard:local .
-podman run --rm -p 127.0.0.1:5000:5000 localhost/pr-ci-dashboard:local
-```
-
-The local container exposes the dashboard and prompts you to connect GitHub.
-Check health at <http://localhost:5000/healthz>.
-
-See the [deployment guide](docs/multi-user-deployment.md) for the Route, required
-Secrets, and the single-pod SQLite deployment. Local runs support manual retests
-using ambient GitHub authentication. Server automation uses the GitHub App.
+The container image uses Red Hat UBI 9 and ships Python, GitHub CLI, and job
+discovery scripts. See the [deployment guide](docs/multi-user-deployment.md)
+for the Route, required Secrets, and the single-pod SQLite deployment.
 
 ## Database and configuration
 
