@@ -1,109 +1,46 @@
 ---
 name: ship
-description: >-
-  Commit, push, build, and redeploy the pr-ci-dashboard container to quay.io and
-  restart the local flake-buster instance. Use when the user says "ship", "ship it",
-  or asks to deploy this dashboard to the local container.
+description: Commit and push pr-ci-dashboard changes, publish the container to Quay, and redeploy the local flake-buster container. Use when asked to /ship or ship this dashboard.
 disable-model-invocation: true
 ---
 
 # Ship pr-ci-dashboard
 
-Deploy changes from this repo to the local `flake-buster` container.
+The deployment target is the local Podman container `flake-buster` at
+`http://localhost:8181`. For first-time setup, see
+[Run the Quay container locally](../../../README.md#run-the-quay-container-locally).
 
-The canonical procedure, including first-time machine setup, credential sources, and
-troubleshooting, is [`docs/local-deploy.md`](../../../docs/local-deploy.md). Read it when
-anything below fails or when the machine has never run the dashboard. Keep the two files in
-sync, together with `.claude/commands/ship.md`.
+## Commit, build, and publish
 
-## Prerequisites
+1. Review the diff, run the Python and frontend tests from `.github/workflows/ci.yaml`,
+   and commit only the changes being shipped. Push to the intended branch.
+2. Build with the repository's current `Containerfile`, tag the image
+   `quay.io/jluhrsen/pr-ci-dashboard:latest`, and label it
+   `org.opencontainers.image.revision` with the full commit SHA.
+3. Push to Quay using the existing Podman login. Use `podman push --digestfile`
+   to record the published digest and pull that digest for the local redeploy.
+   CI can also publish `latest`, so use the digest to select the exact image.
+   If the push fails but the build succeeds, use the local image ID and report
+   that Quay publication failed.
 
-- Changes are tested and ready to release
-- `~/.config/fb.env` exists with the three runtime values
-- Podman secret `fb-github-app-key` is configured
-- `~/.config/gcloud/application_default_credentials.json` exists, with a quota project
-  matching `ANTHROPIC_VERTEX_PROJECT_ID` in `fb.env`
-- `podman login quay.io` (required for push)
-- `CI_REGISTRY_TOKEN` + `podman login registry.ci.openshift.org` (required for a full
-  `Containerfile` rebuild)
+## Redeploy locally
 
-## Workflow
+Check the runtime config and both Podman secrets before replacing the container.
+Use the existing `~/.config/fb-chai.env` with `GOOGLE_OAUTH_CLIENT_SECRET` and
+`CHAI_MCP_ENDPOINT`. Keep the existing `fb-chai-keys` secret paired with the
+`fb-data` volume so the dashboard can still decrypt saved Chai tokens.
 
-Run these steps in order. Do not skip steps.
-
-### 1. Commit and push
-
-```bash
-git status
-git diff
-git log -3 --oneline
-```
-
-Stage relevant changes, commit with a concise message, then push:
+Replace only the `flake-buster` container, if it exists. Never remove the volume.
+Set `image` to the pulled digest reference or the local build's image ID.
 
 ```bash
-git add <files>
-git commit -m "Your commit message here."
-git push
+opts=(--env-file ~/.config/fb-chai.env -p 127.0.0.1:8181:5000 -v fb-data:/data)
+opts+=(--secret fb-chai-keys,uid=1001,mode=0400 -e CHAI_TOKEN_KEYS_FILE=/run/secrets/fb-chai-keys)
+opts+=(--secret fb-github-app-key,target=/secrets/github-app/private-key.pem,uid=1001,mode=0400)
+podman run -d --pull=never --name flake-buster "${opts[@]}" "$image"
 ```
 
-### 2. Build and push image
-
-From the repository root, try the full image build first:
-
-```bash
-podman build -f Containerfile -t quay.io/jluhrsen/pr-ci-dashboard:latest .
-```
-
-If the OpenShift builder base image is unavailable (registry auth), use an incremental rebuild
-from the published image instead:
-
-```bash
-podman build -f - -t quay.io/jluhrsen/pr-ci-dashboard:latest . <<'EOF'
-FROM quay.io/jluhrsen/pr-ci-dashboard:latest
-USER 0
-WORKDIR /app
-COPY . /app
-RUN pip3.11 install --no-cache-dir /app
-USER 1001
-WORKDIR /home/claude
-EOF
-```
-
-Push to Quay:
-
-```bash
-podman push quay.io/jluhrsen/pr-ci-dashboard:latest
-```
-
-### 3. Pull latest image
-
-```bash
-podman pull quay.io/jluhrsen/pr-ci-dashboard:latest
-```
-
-Skip this step when `podman push` failed but the local build succeeded; use the locally tagged
-image for step 4.
-
-### 4. Replace running container
-
-```bash
-podman rm -f flake-buster
-podman run -d --name flake-buster -p 127.0.0.1:8181:5000 --env-file ~/.config/fb.env -v fb-data:/data -v ~/.config/gcloud/application_default_credentials.json:/secrets/gcp/sa.json:ro --secret source=fb-github-app-key,type=mount,target=/secrets/github-app/private-key.pem,uid=1001,gid=0,mode=0400 quay.io/jluhrsen/pr-ci-dashboard:latest
-```
-
-### 5. Verify
-
-```bash
-podman ps --filter name=flake-buster
-curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8181/healthz
-```
-
-Expect HTTP 200 from `/healthz`.
-
-## Notes
-
-- Image tag is always `latest`; `podman pull` before `run` ensures fresh bits.
-- `fb-data` volume persists SQLite state across redeploys.
-- Dashboard is at http://127.0.0.1:8181/ — not `localhost`, which rootless Podman does not
-  publish on.
+Keep any existing `DASHBOARD_SERVER_MONITORS` setting. Verify HTTP 200 from
+`http://localhost:8181/healthz` and check the running container's image ID
+against the selected image. Use `localhost` in the browser to match the Google
+OAuth callback. Report the commit, image digest, and health check.
