@@ -134,6 +134,69 @@ def test_chai_poll_loop_times_out(monkeypatch):
         list(stream_analysis(client, {"job_urls": ["first", "second"], "job_name": "job", "pr": "o/r#1"}))
 
 
+def test_chai_stream_recovers_from_a_failed_status_check(monkeypatch):
+    import http.client
+    from types import SimpleNamespace
+
+    from pr_ci_dashboard.utils.chai import stream_analysis
+
+    urls = ["first", "second"]
+    result = {"permafail": False, "reason": "Distinct failures", "common_tests": [],
+              "signatures": [{"url": url, "type": "test_failure"} for url in urls]}
+    replies = iter([
+        {"resultType": "task", "taskId": "task-one"},
+        TimeoutError("status check timed out"),
+        {"status": "working"},
+        {"status": "completed", "result": {"structuredContent": {"result": result}}},
+    ])
+    requests = []
+
+    class Connection:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def request(self, _method, _path, body, _headers):
+            requests.append(json.loads(body))
+
+        def getresponse(self):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return SimpleNamespace(status=200, read=lambda _: json.dumps({"id": 1, "result": reply}).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr("pr_ci_dashboard.utils.chai.time.sleep", lambda _: None)
+    client = ChaiClient("https://chai.example.test/mcp", "token")
+    events = list(stream_analysis(client, {"job_urls": urls, "job_name": "job", "pr": "o/r#1"}))
+
+    assert events[0]["status"] == "retrying"
+    assert events[1]["status"] == "working"
+    assert events[2] == {"type": "result", "data": result}
+    assert [request["method"] for request in requests] == ["tools/call", "tasks/get", "tasks/get", "tasks/get"]
+    assert all(request["params"]["taskId"] == "task-one" for request in requests[1:])
+
+
+def test_chai_stream_stops_after_three_consecutive_retries(monkeypatch):
+    from types import SimpleNamespace
+
+    from pr_ci_dashboard.utils.chai import ChaiTransientError, stream_analysis
+
+    def unreachable(_task_id):
+        raise ChaiTransientError("Chai returned HTTP 503")
+
+    monkeypatch.setattr("pr_ci_dashboard.utils.chai.time.sleep", lambda _: None)
+    client = SimpleNamespace(submit=lambda _: "task-one", status=unreachable)
+    stream = stream_analysis(client, {"job_urls": ["one", "two"], "job_name": "job", "pr": "o/r#1"})
+
+    for _ in range(3):
+        assert next(stream)["status"] == "retrying"
+    with pytest.raises(ChaiError, match="after 3 retries"):
+        next(stream)
+
+
 def test_reconnect_pause_is_audited_and_stale_rejection_cannot_pause_replacement(tmp_path):
     from pr_ci_dashboard.utils.db import get_audit_log, get_auto_retest_state, set_auto_retest_state
 

@@ -34,8 +34,8 @@ jobs:
       - name: Run test suite
         run: python -m pytest tests/ -v
 
-      - name: Test frontend monitor settings
-        run: node --test tests/monitor-settings.test.cjs
+      - name: Run frontend tests
+        run: node --test tests/*.test.cjs
 
       - name: Syntax-check frontend JS
         run: node --check pr_ci_dashboard/static/app.js

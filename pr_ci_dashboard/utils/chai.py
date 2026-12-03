@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 PROTOCOL = "2026-07-28"
 TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+STATUS_RETRIES = 3
+RETRY_DELAY_SECONDS = 5
 SKILL_URL = (
     "https://github.com/openshift-eng/ai-helpers/blob/"
     "0f1a300cdf4d7f27e935ef4634212802af6661e5/plugins/ci/skills/detect-permafail/SKILL.md"
@@ -19,6 +21,10 @@ class ChaiError(RuntimeError):
 
 class ChaiAuthError(ChaiError):
     """The caller needs to connect or replace their Chai credential."""
+
+
+class ChaiTransientError(ChaiError):
+    """A temporary failure contacting Chai."""
 
 
 class ChaiClient:
@@ -58,13 +64,17 @@ class ChaiClient:
             response = conn.getresponse()
             if response.status in (401, 403):
                 raise ChaiAuthError("Reconnect your Chai token in Settings")
+            if response.status in (408, 429, 500, 502, 503, 504):
+                raise ChaiTransientError(f"Chai returned HTTP {response.status}")
             if response.status != 200:
                 raise ChaiError(f"Chai returned HTTP {response.status}")
             raw = response.read(1_048_577)
             if len(raw) > 1_048_576:
                 raise ChaiError("Chai response exceeded the size limit")
             envelope = json.loads(raw)
-        except (OSError, http.client.HTTPException, ValueError):
+        except (OSError, http.client.IncompleteRead):
+            raise ChaiTransientError("Unable to read the Chai response") from None
+        except (http.client.HTTPException, ValueError):
             raise ChaiError("Unable to read the Chai response") from None
         finally:
             conn.close()
@@ -152,14 +162,26 @@ def decode_result(tool_result, urls):
 def stream_analysis(client, data):
     task_id = client.submit(analysis_question(data))
     started = time.monotonic()
+    failures = 0
     while (elapsed := time.monotonic() - started) < 20 * 60:
-        state = client.status(task_id)
+        try:
+            state = client.status(task_id)
+        except ChaiTransientError as exc:
+            failures += 1
+            if failures > STATUS_RETRIES:
+                raise ChaiError(f"Could not check Chai analysis after {STATUS_RETRIES} retries. {exc}") from exc
+            yield {"type": "output", "status": "retrying", "line": "Couldn’t reach Chai. Retrying…"}
+            time.sleep(RETRY_DELAY_SECONDS)
+            continue
+
+        failures = 0
         if state.get("status") == "completed":
             yield {"type": "result", "data": decode_result(state.get("result"), data["job_urls"])}
             return
         if state.get("status") != "working":
             raise ChaiError("Chai analysis did not complete")
-        yield {"type": "output", "line": f"Chai is analyzing the requested CI runs ({int(elapsed)}s elapsed)."}
+        yield {"type": "output", "status": "working", "checked_at": time.time(),
+               "line": f"Chai is analyzing the requested CI runs ({int(elapsed)}s elapsed)."}
         poll_ms = state.get("pollIntervalMs", 5000)
         time.sleep(min(15, max(2, poll_ms / 1000)) if type(poll_ms) is int else 5)
     raise ChaiError("Chai analysis timed out")

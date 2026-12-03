@@ -1964,7 +1964,11 @@ function showTerminalModal(jobName = '') {
     const body = document.getElementById('terminalBody');
     const header = modal.querySelector('.terminal-header span');
 
-    body.innerHTML = ''; // Clear previous content
+    const status = document.createElement('div');
+    status.className = 'terminal-line';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-atomic', 'true');
+    body.replaceChildren(status);
 
     // Update header with job name if provided
     if (header) {
@@ -1976,6 +1980,7 @@ function showTerminalModal(jobName = '') {
     }
 
     modal.style.display = 'flex';
+    return status;
 }
 
 function hideTerminalModal() {
@@ -1983,81 +1988,80 @@ function hideTerminalModal() {
     modal.style.display = 'none';
 }
 
-function appendTerminalLine(text) {
-    const body = document.getElementById('terminalBody');
-    const line = document.createElement('div');
-    line.className = 'terminal-line';
-    line.textContent = text;
-    body.appendChild(line);
-    // Auto-scroll to bottom
-    body.scrollTop = body.scrollHeight;
+function formatAnalysisDuration(milliseconds) {
+    const seconds = Math.floor(milliseconds / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
 // SSE Streaming Analysis
 async function analyzeWithStreaming(pr, repo, jobName, jobUrls) {
-    return new Promise((resolve, reject) => {
-        // Show terminal modal with job context
-        showTerminalModal(jobName);
+    const status = showTerminalModal(jobName);
+    status.textContent = 'Submitting analysis to Chai…';
+    const started = performance.now();
+    const elapsed = () => formatAnalysisDuration(performance.now() - started);
+    let lastCheck = '';
+    let terminalOutput = '';
 
-        let terminalOutput = ''; // Capture all terminal output
-
-        // Send analysis request via fetch
-        fetch('/api/jobs/analyze-stream', {
+    let reader;
+    try {
+        const response = await fetch('/api/jobs/analyze-stream', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                pr: pr,
-                repo: repo,
-                job_name: jobName,
-                job_urls: jobUrls
-            })
-        }).then(async response => {
-            if (!response.ok) {
-                const error = await response.json().catch(() => ({}));
-                throw new Error(error.error || `HTTP ${response.status}`);
-            }
+            body: JSON.stringify({pr, repo, job_name: jobName, job_urls: jobUrls}),
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.error || `HTTP ${response.status}`);
+        }
 
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
+        reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
+        while (true) {
+            const {done, value} = await reader.read();
+            if (done) break;
 
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop(); // Keep incomplete line in buffer
+            buffer += decoder.decode(value, {stream: true});
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
 
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        const data = JSON.parse(line.substring(6));
-
-                        if (data.type === 'output') {
-                            appendTerminalLine(data.line);
-                            terminalOutput += data.line + '\n';
-                        } else if (data.type === 'result') {
-                            // Attach terminal output to result for JSON display
-                            const resultWithTerminal = {
-                                ...data.data,
-                                _terminalOutput: terminalOutput
-                            };
-                            resolve(resultWithTerminal);
-                            return;
-                        } else if (data.type === 'error') {
-                            appendTerminalLine('ERROR: ' + data.message);
-                            reject(new Error(data.message));
-                            return;
-                        }
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                const event = JSON.parse(line.substring(6));
+                if (event.type === 'output') {
+                    const retrying = event.status === 'retrying';
+                    if (!retrying) {
+                        lastCheck = Number.isFinite(event.checked_at)
+                            ? new Date(event.checked_at * 1000).toLocaleTimeString()
+                            : new Date().toLocaleTimeString();
                     }
+                    const message = retrying ? event.line : 'Chai is still working';
+                    const check = lastCheck ? ` · Last successful check at ${lastCheck}` : '';
+                    status.textContent = `${message} · ${elapsed()} elapsed${check}`;
+                    terminalOutput += `${event.line}\n`;
+                } else if (event.type === 'result') {
+                    const result = event.data;
+                    if (result.error) {
+                        status.textContent = result.reason || result.error;
+                    } else {
+                        const verdict = result.permafail ? 'Permafail detected' : 'No permafail detected';
+                        status.textContent = `Analysis complete in ${elapsed()}. ${verdict} across ${jobUrls.length} runs.\n${result.reason}`;
+                    }
+                    return {...result, _terminalOutput: terminalOutput};
+                } else if (event.type === 'error') {
+                    throw new Error(event.message);
                 }
             }
-            throw new Error("Analysis ended before a result was available");
-        }).catch(error => {
-            appendTerminalLine('Connection error: ' + error.message);
-            reject(error);
-        });
-    });
+        }
+        throw new Error('Analysis ended before a result was available');
+    } catch (error) {
+        status.textContent = `Analysis interrupted. ${error.message}`;
+        throw error;
+    } finally {
+        reader?.releaseLock();
+    }
 }
 
 
