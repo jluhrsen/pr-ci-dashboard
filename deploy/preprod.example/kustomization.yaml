@@ -27,17 +27,3 @@ patches:
           paas.redhat.com/appcode: REPLACE_WITH_APPCODE
       spec:
         storageClassName: rh-internal-iscsi
-  - target:
-      kind: Deployment
-      name: pr-ci-dashboard
-    # Keep the live env ordering so a matching overlay does not restart the pod.
-    patch: |-
-      - op: test
-        path: /spec/template/spec/containers/0/name
-        value: dashboard
-      - op: test
-        path: /spec/template/spec/containers/0/env/3/name
-        value: DASHBOARD_SERVER_MONITORS
-      - op: replace
-        path: /spec/template/spec/containers/0/env/3/value
-        value: "0"

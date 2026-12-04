@@ -24,8 +24,9 @@ provisioned `images-paas-push-config` Secret. The runtime needs pull access to
 the Images.PaaS repository.
 
 Copy the example into the ignored local overlay and set the Route host,
-application code, and image digest there. The example keeps server monitors
-disabled, matching the current preprod configuration.
+application code, and image digest there. The background monitor is on by
+default. It processes PRs selected for monitoring even when no one has the
+dashboard open.
 
 ```sh
 cp -r deploy/preprod.example deploy/preprod
