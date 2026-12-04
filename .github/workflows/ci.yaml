@@ -44,6 +44,9 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: quay-publish-main
+      queue: max
     steps:
       - uses: actions/checkout@v4
 
@@ -71,10 +74,23 @@ jobs:
 
       - name: Build image
         if: steps.creds.outputs.have == 'true'
-        run: podman build -f Containerfile -t "$IMAGE:latest" -t "$IMAGE:${GITHUB_SHA::12}" .
+        run: |
+          podman build -f Containerfile --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:${GITHUB_SHA::12}" .
 
-      - name: Push image
+      - name: Publish image
         if: steps.creds.outputs.have == 'true'
         run: |
-          podman push "$IMAGE:latest"
-          podman push "$IMAGE:${GITHUB_SHA::12}"
+          commit_image="$IMAGE:${GITHUB_SHA::12}"
+          podman push "$commit_image"
+
+          main_ref=$(git ls-remote --exit-code origin refs/heads/main)
+          main_tip=${main_ref%%[[:space:]]*}
+          if [[ "$main_tip" != "$GITHUB_SHA" ]]; then
+            echo "Main moved to $main_tip. Leaving the release tags unchanged."
+            exit 0
+          fi
+
+          podman push "$commit_image" "docker://$IMAGE:latest"
+          podman push --digestfile "$RUNNER_TEMP/preprod.digest" "$commit_image" "docker://$IMAGE:preprod-release"
+          printf 'Published `%s@%s` for `%s`\n' "$IMAGE" "$(cat "$RUNNER_TEMP/preprod.digest")" "$GITHUB_SHA"             >> "$GITHUB_STEP_SUMMARY"
