@@ -39,6 +39,7 @@ dashboard.db-journal
 
 # Temporary files
 /tmp/
+/deploy/preprod/
 
 # Superpowers session state (keep mockup content, ignore runtime state)
 .superpowers/brainstorm/*/state/

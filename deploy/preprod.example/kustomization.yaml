@@ -1,0 +1,43 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: flake-buster--runtime-int
+resources:
+  - ../../k8s
+images:
+  - name: quay.io/jluhrsen/pr-ci-dashboard
+    newName: images.paas.redhat.com/flake-buster/pr-ci-dashboard
+    digest: sha256:d4c9b899e1428279264a97c648415606511bce8867426fd901aeabbba0b01e9e
+patches:
+  - patch: |-
+      apiVersion: route.openshift.io/v1
+      kind: Route
+      metadata:
+        name: pr-ci-dashboard
+        labels:
+          shard: internal
+          paas.redhat.com/appcode: REPLACE_WITH_APPCODE
+      spec:
+        host: flake-buster.apps.example.com
+  - patch: |-
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: dashboard-data
+        labels:
+          paas.redhat.com/appcode: REPLACE_WITH_APPCODE
+      spec:
+        storageClassName: rh-internal-iscsi
+  - target:
+      kind: Deployment
+      name: pr-ci-dashboard
+    # Keep the live env ordering so a matching overlay does not restart the pod.
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/name
+        value: dashboard
+      - op: test
+        path: /spec/template/spec/containers/0/env/3/name
+        value: DASHBOARD_SERVER_MONITORS
+      - op: replace
+        path: /spec/template/spec/containers/0/env/3/value
+        value: "0"
