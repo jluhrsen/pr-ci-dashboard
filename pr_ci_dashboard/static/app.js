@@ -652,12 +652,22 @@ function updateAutoRetestMonitor() {
         return;
     }
 
-    DOM.monitoredPrsList.innerHTML = '';
+    const expandedKeys = new Set(
+        Array.from(DOM.monitoredPrsList.querySelectorAll('details[open]'), item => item.dataset.prKey)
+    );
+    DOM.monitoredPrsList.replaceChildren();
     monitoredPRs.forEach(([prKey, record]) => {
         const [owner, repo, number] = prKey.split('/');
-        const item = createElement('div', 'monitored-pr-item');
+        const item = createElement('details', 'monitored-pr-item', '', {open: expandedKeys.has(prKey)});
+        item.dataset.prKey = prKey;
 
-        const info = createElement('div', 'monitored-pr-info', `${owner}/${repo}#${number}`);
+        const summary = createElement('summary', 'monitored-pr-summary');
+        const info = createElement('span', 'monitored-pr-info', '', {title: `${owner}/${repo}#${number}`});
+        info.append(
+            createElement('span', 'monitored-pr-repo', `${owner}/${repo}`),
+            createElement('span', '', `#${number}`)
+        );
+        summary.appendChild(info);
 
         const actions = createElement('div', 'monitored-pr-actions');
 
@@ -668,11 +678,22 @@ function updateAutoRetestMonitor() {
         };
 
         const settings = createElement('div', 'monitored-pr-settings');
-        for (const [field, label] of [['enabled', 'Auto-retest'], ['ai_enabled', 'AI permafail']]) {
+        for (const [field, label, symbol] of [
+            ['enabled', 'Auto-retest', '↻'],
+            ['ai_enabled', 'AI permafail', '✦'],
+        ]) {
+            const enabled = Boolean(record[field]);
+            const indicatorText = `${label}: ${enabled ? 'On' : 'Off'}`;
+            const indicator = createElement('span', 'monitored-pr-indicator', symbol, {title: indicatorText});
+            indicator.classList.toggle('is-on', enabled);
+            indicator.setAttribute('role', 'img');
+            indicator.setAttribute('aria-label', indicatorText);
+            summary.appendChild(indicator);
+
             const toggleLabel = createElement('label', 'monitored-pr-setting');
             const toggle = createElement('input');
             toggle.type = 'checkbox';
-            toggle.checked = record[field];
+            toggle.checked = enabled;
             toggle.onchange = () => changeMonitorSetting(prKey, field, toggle.checked, 'manual (monitor panel)');
             toggleLabel.append(
                 toggle,
@@ -682,9 +703,9 @@ function updateAutoRetestMonitor() {
         }
 
         actions.appendChild(jumpBtn);
-        item.appendChild(info);
-        item.appendChild(settings);
-        item.appendChild(actions);
+        const controls = createElement('div', 'monitored-pr-controls');
+        controls.append(settings, actions);
+        item.append(summary, controls);
 
         DOM.monitoredPrsList.appendChild(item);
     });
