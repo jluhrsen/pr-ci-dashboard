@@ -874,15 +874,9 @@ function showPermafailModal(reason, isPermafail = true, fullResult = null) {
     if (fullResult) {
         const displayReason = reason || "No analysis details available";
 
-        // Extract terminal output if available, otherwise use the result object
-        let jsonDisplay;
-        if (fullResult._terminalOutput) {
-            // Use raw terminal output which contains the original analyzer JSON
-            jsonDisplay = fullResult._terminalOutput;
-        } else {
-            // Fallback to formatted result object
-            jsonDisplay = JSON.stringify(fullResult, null, 2);
-        }
+        const resultDetails = {...fullResult};
+        delete resultDetails._terminalOutput;
+        const jsonDisplay = JSON.stringify(resultDetails, null, 2);
 
         const summary = createElement('div');
         summary.append(createElement('strong', '', 'Summary'), createElement('p', '', displayReason));
@@ -2001,7 +1995,6 @@ async function analyzeWithStreaming(pr, repo, jobName, jobUrls) {
     const started = performance.now();
     const elapsed = () => formatAnalysisDuration(performance.now() - started);
     let lastCheck = '';
-    let terminalOutput = '';
 
     let reader;
     try {
@@ -2040,7 +2033,6 @@ async function analyzeWithStreaming(pr, repo, jobName, jobUrls) {
                     const message = retrying ? event.line : 'Chai is still working';
                     const check = lastCheck ? ` · Last successful check at ${lastCheck}` : '';
                     status.textContent = `${message} · ${elapsed()} elapsed${check}`;
-                    terminalOutput += `${event.line}\n`;
                 } else if (event.type === 'result') {
                     const result = event.data;
                     if (result.error) {
@@ -2049,7 +2041,7 @@ async function analyzeWithStreaming(pr, repo, jobName, jobUrls) {
                         const verdict = result.permafail ? 'Permafail detected' : 'No permafail detected';
                         status.textContent = `Analysis complete in ${elapsed()}. ${verdict} across ${jobUrls.length} runs.\n${result.reason}`;
                     }
-                    return {...result, _terminalOutput: terminalOutput};
+                    return result;
                 } else if (event.type === 'error') {
                     throw new Error(event.message);
                 }

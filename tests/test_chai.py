@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 from cryptography.fernet import Fernet
 
-from pr_ci_dashboard.utils.chai import ChaiClient, ChaiError, decode_result
+from pr_ci_dashboard.utils.chai import ChaiClient, ChaiError, analysis_question, decode_result
 from pr_ci_dashboard.utils.chai_tokens import ChaiTokens
 from pr_ci_dashboard.utils.db import init_db
 
@@ -24,6 +24,40 @@ def test_encrypted_token_store_is_per_identity_and_rotatable(tmp_path):
     assert ChaiTokens(path, new).get("google-one") == "private-token"
     rotated.delete("google-one")
     assert rotated.get("google-one") is None
+
+
+def test_analysis_question_supplies_classifier_pr_context():
+    urls = ["https://example.test/1", "https://example.test/2"]
+    question = analysis_question({
+        "job_urls": urls, "job_name": "e2e-test", "pr": "openshift/ovn-kubernetes#3681",
+    })
+    assert json.loads(question.rsplit("\n", 1)[1]) == {
+        "failure_urls": urls,
+        "job_name": "e2e-test",
+        "pr_info": {"repository": "openshift/ovn-kubernetes", "pr_number": 3681},
+    }
+
+
+@pytest.mark.parametrize("last_job", [
+    "openshift-ovn-kubernetes-3681-periodics-e2e-aws-ovn-ocp-conformance",
+    "openshift-ovn-kubernetes-3681-periodics-e2e-aws-ovn-ocp-conformance-serial",
+])
+def test_analysis_question_uses_consistent_payload_run_job_name(last_job):
+    base = "https://prow.ci.openshift.org/view/gs/test-platform-results-public/logs/"
+    run_job = "openshift-ovn-kubernetes-3681-periodics-e2e-aws-ovn-ocp-conformance"
+    display_job = "periodic-ci-openshift-microshift-release-4.18-periodics-e2e-aws-ovn-ocp-conformance"
+    urls = [f"{base}{run_job}/100", f"{base}{last_job}/200"]
+    question = analysis_question({
+        "job_urls": urls, "job_name": display_job, "pr": "openshift/ovn-kubernetes#3681",
+    })
+    expected = run_job if last_job == run_job else display_job
+    assert json.loads(question.rsplit("\n", 1)[1])["job_name"] == expected
+
+
+def test_decode_result_distinguishes_reported_analysis_error():
+    tool_result = {"structuredContent": {"result": {"error": "Could not get CI artifacts"}}}
+    with pytest.raises(ChaiError, match="Chai reported an analysis error"):
+        decode_result(tool_result, [])
 
 
 def test_decode_result_validates_and_orders_signatures():

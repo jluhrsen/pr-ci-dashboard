@@ -48,9 +48,23 @@ test('Chai progress replaces the previous status and the modal shows the final v
     assert.equal(body.children[0].textContent, `Couldn’t reach Chai. Retrying… · 7m 50s elapsed · ${check}`);
     await send({type: 'result', data: {permafail: false, reason: 'Distinct failures'}}, 476);
     close();
-    assert.equal((await result).permafail, false);
+    assert.equal(JSON.stringify(await result), JSON.stringify({permafail: false, reason: 'Distinct failures'}));
     assert.equal(body.children.length, 1);
     assert.match(body.children[0].textContent, /complete in 7m 56s.*No permafail detected across 2 runs.*Distinct failures/is);
+});
+
+test('full analysis details render the verdict instead of legacy progress output', () => {
+    const body = {replaceChildren(...children) { this.children = children; }};
+    const node = () => ({style: {}, append(...children) { this.children = children; }});
+    const modal = {style: {}, querySelector: selector => selector === '.permafail-modal-body' ? body : node()};
+    const document = {addEventListener() {}, getElementById: () => modal, createElement: node};
+    const context = createContext({document, window: {fetch() {}}});
+    runInContext(app, context);
+
+    const result = {permafail: true, reason: 'Matching infrastructure failures',
+        signatures: [{url: 'one', type: 'infra_failure'}]};
+    context.showPermafailModal(result.reason, true, {...result, _terminalOutput: 'Chai is working'});
+    assert.deepEqual(JSON.parse(body.children[1].children[1].textContent), result);
 });
 
 test('an interrupted stream leaves a visible failure instead of stale progress', async () => {
