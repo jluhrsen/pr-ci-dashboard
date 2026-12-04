@@ -1,0 +1,199 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: flake-buster-promote-v1
+  namespace: flake-buster--pipeline
+spec:
+  params:
+    - name: source-reference
+      type: string
+      default: preprod-release
+    - name: allow-rollout
+      type: string
+      default: "false"
+  volumes:
+    - name: promotion
+      emptyDir: {}
+    - name: registry-push
+      secret:
+        secretName: images-paas-push-config
+  steps:
+    - name: resolve
+      image: quay.io/skopeo/stable@sha256:4c137163f3c9b553155b2abef5baa7f0009f7dde2dd05e701826ff50319d8dcb
+      computeResources:
+        requests:
+          cpu: 128m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: HOME
+          value: "/tekton/home"
+        - name: SOURCE_REFERENCE
+          value: "$(params.source-reference)"
+      volumeMounts:
+        - name: promotion
+          mountPath: /promotion
+      script: |
+        #!/bin/sh
+        set -eu
+        repo=quay.io/jluhrsen/pr-ci-dashboard
+        case "$SOURCE_REFERENCE" in
+          sha256:*) source="docker://$repo@$SOURCE_REFERENCE" ;;
+          *) source="docker://$repo:$SOURCE_REFERENCE" ;;
+        esac
+        digest=$(skopeo inspect --no-creds --format '{{.Digest}}' "$source")
+        printf '%s\n' "$digest" | grep -Eq '^sha256:[a-f0-9]{64}$'
+        printf '%s\n' "$digest" > /promotion/digest
+        printf 'Resolved %s to %s\n' "$source" "$digest"
+    - name: compare
+      image: quay.io/openshift/origin-cli@sha256:a983a2865a8c82fad779eb362f45e31d8c55c3b8d0d41227f63cbafc1fbe42c6
+      computeResources:
+        requests:
+          cpu: 128m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: HOME
+          value: "/tekton/home"
+        - name: ALLOW_ROLLOUT
+          value: "$(params.allow-rollout)"
+      volumeMounts:
+        - name: promotion
+          mountPath: /promotion
+      script: |
+        #!/bin/sh
+        set -eu
+        namespace=flake-buster--runtime-int
+        target=images.paas.redhat.com/flake-buster/pr-ci-dashboard@$(cat /promotion/digest)
+        snapshot=$(oc -n "$namespace" --request-timeout=15s get deployment/pr-ci-dashboard -o jsonpath='{.metadata.resourceVersion}{" "}{.spec.template.spec.containers[?(@.name=="dashboard")].image}')
+        read -r version current <<EOF
+        $snapshot
+        EOF
+        test -n "$current"
+        case "$version" in ''|*[!0-9]*) echo 'Invalid Deployment resource version' >&2; exit 1 ;; esac
+        if [ "$current" = "$target" ]; then
+          printf 'Deployment already uses %s\n' "$target"
+          exit 0
+        fi
+        if [ "$ALLOW_ROLLOUT" != true ]; then
+          printf 'Check-only run found a different image: %s\n' "$current" >&2
+          exit 1
+        fi
+        printf '%s\n' "$version" > /promotion/change-version
+    - name: copy
+      image: quay.io/skopeo/stable@sha256:4c137163f3c9b553155b2abef5baa7f0009f7dde2dd05e701826ff50319d8dcb
+      computeResources:
+        requests:
+          cpu: 128m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: HOME
+          value: "/tekton/home"
+      volumeMounts:
+        - name: promotion
+          mountPath: /promotion
+        - name: registry-push
+          mountPath: /registry-push
+          readOnly: true
+      script: |
+        #!/bin/sh
+        set -eu
+        if [ ! -f /promotion/change-version ]; then
+          echo 'Image already deployed. Skipping the registry push.'
+          exit 0
+        fi
+        umask 077
+        authfile=$(mktemp /tmp/flake-buster-auth.XXXXXX)
+        trap 'rm -f "$authfile"' EXIT
+        {
+          printf '{"auths":'
+          cat /registry-push/.dockercfg
+          printf '}\n'
+        } > "$authfile"
+        digest=$(cat /promotion/digest)
+        source="docker://quay.io/jluhrsen/pr-ci-dashboard@$digest"
+        tagged="docker://images.paas.redhat.com/flake-buster/pr-ci-dashboard:build-${digest#sha256:}"
+        skopeo copy --preserve-digests --src-no-creds --dest-authfile "$authfile" "$source" "$tagged"
+        actual=$(skopeo inspect --authfile "$authfile" --format '{{.Digest}}' "$tagged")
+        test "$actual" = "$digest"
+        printf 'Verified %s at %s\n' "$tagged" "$actual"
+    - name: verify-rollout
+      image: quay.io/openshift/origin-cli@sha256:a983a2865a8c82fad779eb362f45e31d8c55c3b8d0d41227f63cbafc1fbe42c6
+      computeResources:
+        requests:
+          cpu: 128m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: HOME
+          value: "/tekton/home"
+      volumeMounts:
+        - name: promotion
+          mountPath: /promotion
+      script: |
+        #!/bin/sh
+        set -eu
+        namespace=flake-buster--runtime-int
+        deployment=deployment/pr-ci-dashboard
+        target=images.paas.redhat.com/flake-buster/pr-ci-dashboard@$(cat /promotion/digest)
+        if [ -f /promotion/change-version ]; then
+          version=$(cat /promotion/change-version)
+          patch=$(printf '{"metadata":{"resourceVersion":"%s"},"spec":{"template":{"spec":{"containers":[{"name":"dashboard","image":"%s"}]}}}}' "$version" "$target")
+          oc -n "$namespace" --request-timeout=15s patch "$deployment" --type=strategic -p "$patch" -o name
+        fi
+        attempt=1
+        while [ "$attempt" -le 24 ]; do
+          snapshot=$(oc -n "$namespace" --request-timeout=10s get "$deployment" -o jsonpath='{.spec.template.spec.containers[?(@.name=="dashboard")].image}{"|"}{.metadata.generation}{"|"}{.status.observedGeneration}{"|"}{.spec.replicas}{"|"}{.status.updatedReplicas}{"|"}{.status.availableReplicas}')
+          IFS='|' read -r image generation observed desired updated available <<EOF
+        $snapshot
+        EOF
+          if [ "$image" != "$target" ]; then
+            printf 'Deployment now points to a different image: %s\n' "$image" >&2
+            exit 1
+          fi
+          if [ "$generation" = "$observed" ] && [ "$desired" = "$updated" ] && [ "$desired" = "$available" ] && [ "$desired" -gt 0 ]; then
+            printf 'Deployment generation %s is available with %s replica(s) on %s\n' "$generation" "$available" "$target"
+            exit 0
+          fi
+          sleep 5
+          attempt=$((attempt + 1))
+        done
+        echo 'Deployment did not become available in time' >&2
+        exit 1

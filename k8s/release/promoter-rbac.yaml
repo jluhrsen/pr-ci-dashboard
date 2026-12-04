@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: flake-buster-promoter
+  namespace: flake-buster--pipeline
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: flake-buster-promoter
+  namespace: flake-buster--runtime-int
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["pr-ci-dashboard"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flake-buster-promoter
+  namespace: flake-buster--runtime-int
+subjects:
+  - kind: ServiceAccount
+    name: flake-buster-promoter
+    namespace: flake-buster--pipeline
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: flake-buster-promoter

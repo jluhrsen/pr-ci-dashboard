@@ -177,6 +177,8 @@ tasks across restarts. AI analysis can stay enabled with retests off.
 The container image uses Red Hat UBI 9 and ships Python, GitHub CLI, and job
 discovery scripts. See the [deployment guide](docs/multi-user-deployment.md)
 for the Route, required Secrets, and the single-pod SQLite deployment.
+The [preprod runbook](docs/preprod-release.md) covers the internal Route,
+runtime overlay, and automatic image promotion.
 
 ## Database and configuration
 

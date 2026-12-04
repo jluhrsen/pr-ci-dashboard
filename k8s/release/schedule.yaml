@@ -1,0 +1,122 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: flake-buster-scheduler
+  namespace: flake-buster--pipeline
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: flake-buster-scheduler
+  namespace: flake-buster--pipeline
+rules:
+  - apiGroups: ["tekton.dev"]
+    resources: ["taskruns"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flake-buster-scheduler
+  namespace: flake-buster--pipeline
+subjects:
+  - kind: ServiceAccount
+    name: flake-buster-scheduler
+    namespace: flake-buster--pipeline
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: flake-buster-scheduler
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: flake-buster-release-schedule
+  namespace: flake-buster--pipeline
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 720
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: flake-buster-scheduler
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: promote
+              image: quay.io/openshift/origin-cli@sha256:a983a2865a8c82fad779eb362f45e31d8c55c3b8d0d41227f63cbafc1fbe42c6
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: PIPELINE_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                - name: SCHEDULE_JOB
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['batch.kubernetes.io/job-name']
+                - name: SCHEDULE_JOB_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['batch.kubernetes.io/controller-uid']
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  test -n "$SCHEDULE_JOB"
+                  test -n "$SCHEDULE_JOB_UID"
+                  kubectl_pipeline() {
+                    oc -n "$PIPELINE_NAMESPACE" --request-timeout=15s "$@"
+                  }
+                  if ! kubectl_pipeline create -f - <<EOF
+                  apiVersion: tekton.dev/v1
+                  kind: TaskRun
+                  metadata:
+                    name: $SCHEDULE_JOB
+                    ownerReferences:
+                      - apiVersion: batch/v1
+                        kind: Job
+                        name: $SCHEDULE_JOB
+                        uid: $SCHEDULE_JOB_UID
+                  spec:
+                    serviceAccountName: flake-buster-promoter
+                    taskRef:
+                      name: flake-buster-promote-v1
+                    timeout: "10m"
+                    params:
+                      - name: allow-rollout
+                        value: "true"
+                  EOF
+                  then
+                    owner=$(kubectl_pipeline get taskrun "$SCHEDULE_JOB" -o jsonpath='{.metadata.ownerReferences[0].uid}')
+                    test "$owner" = "$SCHEDULE_JOB_UID"
+                  fi
+                  while :; do
+                    status=$(kubectl_pipeline get taskrun "$SCHEDULE_JOB" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}') || status=
+                    case "$status" in
+                      True) echo "Promotion succeeded: $SCHEDULE_JOB"; exit 0 ;;
+                      False) echo "Promotion failed: $SCHEDULE_JOB" >&2; exit 1 ;;
+                    esac
+                    sleep 10
+                  done
