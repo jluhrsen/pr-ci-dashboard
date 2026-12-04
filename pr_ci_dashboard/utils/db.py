@@ -163,6 +163,14 @@ def init_db(db_path=None):
                 status TEXT NOT NULL, created REAL NOT NULL, task_id TEXT
             )
         """)
+        analysis_columns = {row[1] for row in cursor.execute("PRAGMA table_info(monitor_analyses)")}
+        for column, definition in (
+            ("attempts", "INTEGER NOT NULL DEFAULT 1"),
+            ("retry_at", "REAL"),
+            ("error", "TEXT"),
+        ):
+            if column not in analysis_columns:
+                cursor.execute(f"ALTER TABLE monitor_analyses ADD COLUMN {column} {definition}")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS chai_tokens (

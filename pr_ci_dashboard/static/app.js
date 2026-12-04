@@ -505,7 +505,8 @@ function syncMonitorInputs(prKey, {commitThreshold = false} = {}) {
 
 function applyMonitorRecord(prKey, record) {
     const previous = monitorAttribution.get(prKey) || {failure_threshold: DEFAULT_FAILURE_THRESHOLD};
-    const changed = Object.keys(record).some(key => previous[key] !== record[key]);
+    const changed = Object.keys(record).some(key => key !== 'ai_jobs' && previous[key] !== record[key])
+        || JSON.stringify(previous.ai_jobs) !== JSON.stringify(record.ai_jobs);
     const enabled = record.enabled === true;
     const aiEnabled = record.ai_enabled === true;
     const threshold = normalizeFailureThreshold(record.failure_threshold);
@@ -772,6 +773,7 @@ function isJobRetesting(owner, repo, number, jobName) {
 }
 
 function renderPermafailIcon(jobElement, reason, fullResult = null) {
+    jobElement.querySelector('.chai-job-status')?.remove();
     const jobHeader = jobElement.querySelector('.job-name') || jobElement;
 
     // Remove existing icon if present
@@ -795,6 +797,7 @@ function renderPermafailIcon(jobElement, reason, fullResult = null) {
 }
 
 function renderNonPermafailInfo(jobElement, reason, fullResult = null) {
+    jobElement.querySelector('.chai-job-status')?.remove();
     const jobHeader = jobElement.querySelector('.job-name') || jobElement;
 
     // Remove existing info icon if present
@@ -814,7 +817,7 @@ function renderNonPermafailInfo(jobElement, reason, fullResult = null) {
 
     const label = document.createElement('span');
     label.className = 'analysis-label';
-    label.textContent = 'Analyzed';
+    label.textContent = 'No permafail';
 
     iconContainer.appendChild(checkmark);
     iconContainer.appendChild(label);
@@ -831,6 +834,30 @@ function renderNonPermafailInfo(jobElement, reason, fullResult = null) {
     });
 
     jobHeader.appendChild(iconContainer);
+}
+
+function renderChaiJobStatus(jobElement, task, paused) {
+    const header = jobElement.querySelector('.job-name');
+    if (['submitting', 'polling', 'retrying'].includes(task.status)) {
+        const label = paused ? 'AI analysis paused'
+            : task.status === 'retrying' ? 'Retrying AI analysis' : 'AI analyzing';
+        header.appendChild(createElement('span', 'chai-job-status', label));
+    } else if (['failed', 'expired', 'uncertain'].includes(task.status)) {
+        const uncertain = task.status === 'uncertain';
+        const details = createElement('details', 'chai-job-status chai-job-failed');
+        details.append(
+            createElement('summary', '', uncertain ? '⚠ Analysis unconfirmed' : '⚠ Analysis failed'),
+            createElement('p', '', task.message || (uncertain
+                ? 'Chai may have accepted the task, but the dashboard could not confirm it.'
+                : 'Chai did not return a permafail verdict.'))
+        );
+        if (!uncertain) {
+            const retry = createElement('button', 'btn', 'Retry analysis', {type: 'button'});
+            retry.addEventListener('click', () => manualPermafailCheck(jobElement, retry));
+            details.appendChild(retry);
+        }
+        header.appendChild(details);
+    }
 }
 
 function showPermafailModal(reason, isPermafail = true, fullResult = null) {
@@ -1457,11 +1484,12 @@ async function loadPRJobs(owner, repo, number, cardElement) {
 }
 
 function updateCardWithJobs(cardElement, data, owner, repo, number) {
-    renderJobSection(cardElement, `e2e-${owner}-${repo}-${number}`, data.e2e, owner, repo, number, 'E2E', 'e2e');
-    renderJobSection(cardElement, `payload-${owner}-${repo}-${number}`, data.payload, owner, repo, number, 'Payload', 'payload');
+    const head = data.pr?.head_sha;
+    renderJobSection(cardElement, `e2e-${owner}-${repo}-${number}`, data.e2e, owner, repo, number, 'E2E', 'e2e', head);
+    renderJobSection(cardElement, `payload-${owner}-${repo}-${number}`, data.payload, owner, repo, number, 'Payload', 'payload', head);
 }
 
-async function renderJobSection(cardElement, sectionId, jobData, owner, repo, number, displayType, jobType) {
+async function renderJobSection(cardElement, sectionId, jobData, owner, repo, number, displayType, jobType, head) {
     const section = cardElement.querySelector(`#${sectionId}`);
     const header = section.querySelector('.job-section-header');
     const list = section.querySelector('.job-list');
@@ -1519,18 +1547,29 @@ async function renderJobSection(cardElement, sectionId, jobData, owner, repo, nu
     // Render jobs
     list.innerHTML = '';
 
-    if (failed.length > 0) {
-        const activeRetestCount = renderJobItems(list, failed, owner, repo, number, jobType);
-        list.appendChild(createRetestAllButton(owner, repo, number, displayType, jobType, activeRetestCount));
+    const analyses = monitorAttribution.get(`${owner}/${repo}/${number}`)?.ai_jobs;
+    const analyzedRunning = running.flatMap(job => {
+        const task = analyses?.[job.name];
+        return task?.status === 'completed' && task.head === head
+            ? [{name: job.name, urls: [task.url]}] : [];
+    });
 
-        // Load cached permafail results after rendering
-        await loadCachedPermafailResults(list, failed);
+    if (failed.length > 0) {
+        const activeRetestCount = renderJobItems(list, failed, owner, repo, number, jobType, head);
+        list.appendChild(createRetestAllButton(owner, repo, number, displayType, jobType, activeRetestCount));
     } else {
         list.appendChild(createElement('div', '', '✅ No failed jobs', { style: 'padding: 0.5rem;' }));
     }
+    for (const job of analyzedRunning) {
+        const item = createElement('div', 'job-item');
+        Object.assign(item.dataset, {owner, repo, pr: number, jobName: job.name});
+        item.appendChild(createElement('div', 'job-name', `${job.name} (running, previous analysis)`));
+        list.appendChild(item);
+    }
+    await loadCachedPermafailResults(list, [...failed, ...analyzedRunning]);
 }
 
-function renderJobItems(list, failedJobs, owner, repo, number, jobType) {
+function renderJobItems(list, failedJobs, owner, repo, number, jobType, head) {
     let activeRetestCount = 0;
 
     failedJobs.forEach(job => {
@@ -1579,6 +1618,11 @@ function renderJobItems(list, failedJobs, owner, repo, number, jobType) {
         const limitCount = Math.max(job.consecutive || 0, job.urls?.length || 0);
         const threshold = getFailureThreshold(prKey);
         const monitor = monitorAttribution.get(prKey);
+        const task = monitor?.ai_jobs?.[job.name];
+        if (task && task.head === head && task.url === job.urls?.[0]
+                && !jobItem.querySelector('.permafail-icon')) {
+            renderChaiJobStatus(jobItem, task, monitor.ai_needs_reconnect);
+        }
         if ((monitor?.enabled || monitor?.enabled_at) && !isAiAnalysisEnabled(prKey) && limitCount >= threshold) {
             renderRetestLimitBadge(jobItem, limitCount, threshold);
         }
@@ -1680,6 +1724,7 @@ function createRetestAllButton(owner, repo, number, displayType, jobType, active
 // Permafail Detection
 // ========================================
 async function manualPermafailCheck(jobElement, buttonElement) {
+    const buttonLabel = buttonElement.textContent;
     // Disable button and show loading state
     buttonElement.disabled = true;
     buttonElement.textContent = 'Checking...';
@@ -1695,7 +1740,7 @@ async function manualPermafailCheck(jobElement, buttonElement) {
         console.error('Missing job data on element:', jobElement);
         buttonElement.textContent = 'Error: Missing data';
         setTimeout(() => {
-            buttonElement.textContent = 'Check for Permafail';
+            buttonElement.textContent = buttonLabel;
             buttonElement.disabled = false;
         }, 2000);
         return;
@@ -1704,7 +1749,7 @@ async function manualPermafailCheck(jobElement, buttonElement) {
     if (jobUrls.length < 2) {
         buttonElement.textContent = 'Not enough failures';
         setTimeout(() => {
-            buttonElement.textContent = 'Check for Permafail';
+            buttonElement.textContent = buttonLabel;
             buttonElement.disabled = false;
         }, 2000);
         return;
@@ -1772,7 +1817,7 @@ async function manualPermafailCheck(jobElement, buttonElement) {
             showToast(`Analysis failed for ${jobName}: ${errorMsg}`, 'error', 10000);
             buttonElement.textContent = 'Analysis failed';
             setTimeout(() => {
-                buttonElement.textContent = 'Check for Permafail';
+                buttonElement.textContent = buttonLabel;
                 buttonElement.disabled = false;
             }, 3000);
             return; // Fail open - don't set permafail
@@ -1795,7 +1840,7 @@ async function manualPermafailCheck(jobElement, buttonElement) {
         console.error('Manual permafail check failed:', error);
         buttonElement.textContent = 'Check Failed';
         setTimeout(() => {
-            buttonElement.textContent = 'Check for Permafail';
+            buttonElement.textContent = buttonLabel;
             buttonElement.disabled = false;
         }, 2000);
         showToast('Permafail check failed: ' + error.message, 'error');

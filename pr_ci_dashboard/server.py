@@ -551,8 +551,11 @@ def api_auto_retest_get():
         if server_monitors_enabled():
             work = MonitorWork(app.config.get("DB_PATH") or DB_PATH)
             issues, pending_retests = work.analysis_issues(), work.retest_issues()
+            analyses = work.analysis_jobs()
             for key, record in state.items():
                 record["ai_task_issue"] = issues.get(key)
+                if key in analyses:
+                    record["ai_jobs"] = analyses[key]
                 record["retest_issue"] = "Check PR comments" if key in pending_retests else None
         return jsonify({key: public_monitor_record(record) for key, record in state.items()})
     except Exception as e:
