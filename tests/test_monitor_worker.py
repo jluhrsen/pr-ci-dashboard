@@ -149,3 +149,28 @@ def test_worker_batches_retests_by_type_with_individual_run_keys(tmp_path, monke
     assert len(calls) == 1
     assert calls[0][0] == ("o", "r", 1, ["x", "y"], "e2e")
     assert calls[0][1]["run_keys"] == {job: f"{head}:{url}" for job, url in zip(("x", "y"), urls)}
+
+
+def test_confirmed_transient_analysis_failure_retries_twice(tmp_path):
+    path = tmp_path / "worker.db"
+    init_db(str(path))
+    pr = "o/r/1"
+    settings = set_auto_retest_state(pr, ai_enabled=True, db_path=path,
+                                     actor="Owner", subject="owner")
+    data = {"job_name": "job", "job_urls": ["first", "second"], "head_sha": "head"}
+    work = MonitorWork(path)
+    key = work.claim_analysis(pr, settings, data, now=100)
+    for now in (100, 220, 340):
+        work.save_task(key, "chai-task")
+        row = work.pending_analyses()[0]
+        work.fail_analysis(row, "Artifact fetch timed out", transient=True, now=now)
+        assert work.claim_analysis(pr, settings, data, now=now + 1) is None
+        if now != 340:
+            assert work.analysis_jobs()[pr]["job"]["status"] == "retrying"
+            work = MonitorWork(path)
+            assert work.claim_analysis(pr, settings, data, now=now + 120) == key
+    assert work.claim_analysis(pr, settings, data, now=1000) is None
+    state = work.analysis_jobs()[pr]["job"]
+    assert state["status"] == "failed"
+    assert state["message"] == "Artifact fetch timed out"
+    assert state["url"] == "first"

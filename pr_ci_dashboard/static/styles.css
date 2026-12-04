@@ -394,6 +394,30 @@ h1 {
     font-size: 12px;
 }
 
+.chai-job-status {
+    display: inline-block;
+    margin-left: 0.5rem;
+    padding: 0.125rem 0.375rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 0.8125rem;
+}
+
+.chai-job-failed {
+    background: #fff2d8;
+    border-color: #c28b37;
+    color: #663a00;
+}
+
+.chai-job-failed summary {
+    cursor: pointer;
+}
+
+.chai-job-failed p {
+    margin: 0.25rem 0;
+    overflow-wrap: anywhere;
+}
+
 /* Permafail modal dialog */
 .permafail-modal {
     display: none;

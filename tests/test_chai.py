@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 from cryptography.fernet import Fernet
 
-from pr_ci_dashboard.utils.chai import ChaiClient, ChaiError, analysis_question, decode_result
+from pr_ci_dashboard.utils.chai import ChaiClient, ChaiError, ChaiTransientError, analysis_question, decode_result
 from pr_ci_dashboard.utils.chai_tokens import ChaiTokens
 from pr_ci_dashboard.utils.db import init_db
 
@@ -252,3 +252,15 @@ def test_reconnect_pause_is_audited_and_stale_rejection_cannot_pause_replacement
     tokens.put(owner, "replacement")
     assert get_auto_retest_state(path)[key]["ai_needs_reconnect"] is False
     assert tokens.pause_analysis(key, owner, expired) is False
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("HTTP 503 while fetching prowjob.json", ChaiTransientError),
+    ("Artifact fetch timed out", ChaiTransientError),
+    ("HTTP 301 redirect blocked prowjob.json", ChaiError),
+])
+def test_reported_artifact_failure_transience(reason, expected):
+    result = {"structuredContent": {"result": {"error": reason}}}
+    with pytest.raises(expected) as error:
+        decode_result(result, [])
+    assert type(error.value) is expected
