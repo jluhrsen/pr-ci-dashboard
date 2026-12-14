@@ -1557,6 +1557,9 @@ async function renderJobSection(cardElement, sectionId, jobData, owner, repo, nu
     if (failed.length > 0) {
         const activeRetestCount = renderJobItems(list, failed, owner, repo, number, jobType, head);
         list.appendChild(createRetestAllButton(owner, repo, number, displayType, jobType, activeRetestCount));
+    } else if (jobData.note && running.length === 0) {
+        // Nothing to show for a benign reason (e.g. payload runs pruned upstream)
+        list.appendChild(createElement('div', '', `ℹ️ ${jobData.note}`, { style: 'padding: 0.5rem;' }));
     } else {
         list.appendChild(createElement('div', '', '✅ No failed jobs', { style: 'padding: 0.5rem;' }));
     }
