@@ -44,6 +44,13 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Serialize release publishing: two merges in quick succession must not
+    # push to the same tags concurrently. Older runs are not cancelled, so a
+    # commit tag is never left half-published; the preprod-release step below
+    # does its own check against main's head.
+    concurrency:
+      group: quay-release
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -78,3 +85,21 @@ jobs:
         run: |
           podman push "$IMAGE:latest"
           podman push "$IMAGE:${GITHUB_SHA::12}"
+
+      # The preprod promoter (CronJob flake-buster-release-schedule in
+      # flake-buster--pipeline) polls this tag every 10 minutes, mirrors the
+      # digest to Images.PaaS, and patches the runtime Deployment. Moving the
+      # tag is therefore the release action: only do it after the tests, the
+      # build, and the commit-tag push have all succeeded.
+      - name: Update preprod-release tag
+        if: steps.creds.outputs.have == 'true'
+        run: |
+          git fetch --quiet origin main
+          head=$(git rev-parse FETCH_HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::notice::main is now $head; leaving preprod-release to that run"
+            exit 0
+          fi
+          podman tag "$IMAGE:${GITHUB_SHA::12}" "$IMAGE:preprod-release"
+          podman push "$IMAGE:preprod-release"
+          echo "::notice::preprod-release now points at ${GITHUB_SHA::12}; preprod rolls out within ~10 min"
