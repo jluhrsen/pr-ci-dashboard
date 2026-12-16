@@ -8,7 +8,7 @@ import time
 from .api.chai_settings import chai_enabled, token_store
 from .api.jobs import get_pr_jobs
 from .utils import github_app, validation
-from .utils.chai import ChaiAuthError, ChaiClient, ChaiError, analysis_question, decode_result
+from .utils.chai import ChaiAuthError, ChaiClient, ChaiError, ChaiTransientError, analysis_question, decode_result
 from .utils.db import get_auto_retest_state, get_permafail_status, record_audit
 from .utils.job_executor import get_pr_state
 from .utils.monitor_work import MonitorWork
@@ -185,13 +185,13 @@ class MonitorWorker:
         if result.get("status") == "working":
             return
         if result.get("status") != "completed":
-            self.work.finish_analysis(row["work_key"], "failed")
+            self.work.fail_analysis(row, "Chai ended the task without a verdict")
             return
         data = json.loads(row["data"])
         try:
             analysis = decode_result(result.get("result"), data["job_urls"])
-        except ChaiError:
-            self.work.finish_analysis(row["work_key"], "failed")
+        except ChaiError as exc:
+            self.work.fail_analysis(row, str(exc), transient=isinstance(exc, ChaiTransientError))
             return
 
         self.work.complete_analysis(row, data, analysis)

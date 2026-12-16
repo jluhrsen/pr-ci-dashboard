@@ -10,6 +10,8 @@ from .db import _MONITOR_SELECT, _insert_analysis, _insert_audit, _monitor_recor
 
 
 RETEST_COOLDOWN_SECONDS = 300
+ANALYSIS_RETRY_SECONDS = 120
+ANALYSIS_MAX_ATTEMPTS = 3
 
 
 class MonitorWork:
@@ -70,8 +72,11 @@ class MonitorWork:
                         AND ai_enabled_subject = ? AND ai_enabled_at = ? AND ai_paused_at IS NULL
                         AND failure_threshold = ?
                 )
-                ON CONFLICT(work_key) DO UPDATE SET status = 'submitting', created = excluded.created
+                ON CONFLICT(work_key) DO UPDATE SET status = 'submitting', created = excluded.created,
+                    attempts = monitor_analyses.attempts + (monitor_analyses.status = 'retrying'),
+                    retry_at = NULL, task_id = NULL, error = NULL
                     WHERE monitor_analyses.status = 'auth-rejected'
+                        OR (monitor_analyses.status = 'retrying' AND monitor_analyses.retry_at <= excluded.created)
             """, (key, pr_key, settings["ai_enabled_subject"], settings["ai_enabled_by"],
                   settings["ai_enabled_at"], json.dumps(data), now,
                   pr_key, settings["ai_enabled_subject"], settings["ai_enabled_at"], settings["failure_threshold"]))
@@ -98,13 +103,30 @@ class MonitorWork:
             return {key: ("Check Chai task status" if status == "uncertain" else "Retry analysis manually")
                     for key, status in rows}
 
+    def analysis_jobs(self):
+        """Return display state for the current AI configuration without task IDs or credentials."""
+        jobs = {}
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            rows = conn.execute("""
+                SELECT a.pr_key, a.data, a.status, a.error FROM monitor_analyses a
+                JOIN auto_retest m ON m.pr_key = a.pr_key AND m.ai_enabled = 1
+                    AND m.ai_enabled_at = a.enabled_at
+                ORDER BY a.created, a.rowid
+            """)
+            for key, raw, status, error in rows:
+                data = json.loads(raw)
+                jobs.setdefault(key, {})[data["job_name"]] = {
+                    "status": status, "message": error, "head": data["head_sha"], "url": data["job_urls"][0],
+                }
+        return jobs
+
     def reconcile_analysis(self, pr_key, enabled_at, job_name, urls):
         """A successful manual analysis can resolve a failed automatic claim."""
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             rows = conn.execute("""
                 SELECT work_key, data FROM monitor_analyses
                 WHERE pr_key = ? AND enabled_at = ?
-                    AND status IN ('uncertain', 'failed', 'expired')
+                    AND status IN ('uncertain', 'failed', 'expired', 'retrying')
             """, (pr_key, enabled_at)).fetchall()
             for key, raw in rows:
                 data = json.loads(raw)
@@ -127,6 +149,16 @@ class MonitorWork:
     def finish_analysis(self, key, status):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE monitor_analyses SET status = ? WHERE work_key = ?", (status, key))
+
+    def fail_analysis(self, row, message, *, transient=False, now=None):
+        now = time.time() if now is None else now
+        retry = transient and row["attempts"] < ANALYSIS_MAX_ATTEMPTS
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("""
+                UPDATE monitor_analyses SET status = ?, error = ?, retry_at = ?
+                WHERE work_key = ? AND status = 'polling' AND task_id = ?
+            """, ("retrying" if retry else "failed", message, now + ANALYSIS_RETRY_SECONDS if retry else None,
+                  row["work_key"], row["task_id"]))
 
     def complete_analysis(self, row, data, result):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
