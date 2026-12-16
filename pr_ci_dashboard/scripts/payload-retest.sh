@@ -95,15 +95,32 @@ fi
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
-# Fetch all payload pages in parallel
+# Fetch all payload pages in parallel, recording each response code.
+# pr-payload-tests prunes old runs, so links on an older PR return 404. That is
+# expected and must not be reported the same way as a parsing failure.
 i=1
 while read -r url; do
   {
-    curl -sL "$url" > "$TMPDIR/payload_$i.html" 2>/dev/null
+    code=$(curl -sL --max-time 20 -o "$TMPDIR/payload_$i.html" -w '%{http_code}' "$url" 2>/dev/null) || code="000"
+    echo "${code:-000}" > "$TMPDIR/status_$i.txt"
   } &
   i=$((i+1))
 done <<< "$PAYLOAD_URLS"
 wait
+
+RUNS_OK=0
+RUNS_GONE=0
+RUNS_ERROR=0
+i=1
+while read -r _url; do
+  code=$(cat "$TMPDIR/status_$i.txt" 2>/dev/null || echo "000")
+  case "$code" in
+    200) RUNS_OK=$((RUNS_OK+1)) ;;
+    404|410) RUNS_GONE=$((RUNS_GONE+1)) ;;
+    *) RUNS_ERROR=$((RUNS_ERROR+1)) ;;
+  esac
+  i=$((i+1))
+done <<< "$PAYLOAD_URLS"
 
 if [ "$JSON_OUTPUT" = false ]; then
   echo "Analyzing all payload runs..."
@@ -116,6 +133,14 @@ fi
 i=1
 while read -r url; do
   html_file="$TMPDIR/payload_$i.html"
+
+  # Skip runs whose page could not be fetched (pruned, or a transient error);
+  # their HTML is an error body, not a job listing.
+  code=$(cat "$TMPDIR/status_$i.txt" 2>/dev/null || echo "000")
+  if [ "$code" != "200" ]; then
+    i=$((i+1))
+    continue
+  fi
 
   # Get timestamp for this run
   timestamp=$(grep -E 'Created:' "$html_file" 2>/dev/null | \
@@ -167,6 +192,22 @@ while read -r url; do
         if (job ~ /^periodic-ci-/) {
           print job "|'"$timestamp"'|success|" url_arr[1]
         }
+      }
+    }
+  ' "$html_file" >> "$jobs_file" 2>/dev/null || true
+
+  # Process pending jobs (text-warning - triggered but not finished)
+  awk '
+    /<span class="text-warning">/ {
+      match($0, /<span class="text-warning">([^<]+)<\/span>/, arr)
+      job = arr[1]
+      getline; getline  # Skip next 2 lines to get to <a href>
+      url = ""
+      if (match($0, /href="([^"]+)"/, url_arr)) {
+        url = url_arr[1]
+      }
+      if (job ~ /^periodic-ci-/) {
+        print job "|'"$timestamp"'|running|" url
       }
     }
   ' "$html_file" >> "$jobs_file" 2>/dev/null || true
@@ -231,10 +272,25 @@ if [ -f "$TMPDIR/payload_jobs.txt" ] && [ -s "$TMPDIR/payload_jobs.txt" ]; then
   done < "$TMPDIR/payload_jobs_unverified.txt"
 fi
 
-# Check if we found any jobs
+# Check if we found any jobs. In --json mode this must still be valid JSON:
+# printing prose here is what made the dashboard report "Failed to parse JSON".
 if [ ! -f "$TMPDIR/payload_jobs.txt" ] || [ ! -s "$TMPDIR/payload_jobs.txt" ]; then
-  echo "No payload jobs found in any run"
-  echo "NOTE: If payload runs exist but no jobs were found, the HTML structure may have changed."
+  if [ "$JSON_OUTPUT" = true ]; then
+    if [ "$RUNS_OK" -eq 0 ]; then
+      # Nothing to parse: every run page is gone or unreachable, not a failure.
+      printf '{"failed":[],"running":[],"note":"%d payload run(s) are no longer available on pr-payload-tests"}\n' "$NUM_URLS"
+    else
+      # Pages loaded but held no jobs: the HTML structure likely changed.
+      printf '{"error":"No payload jobs found in %d reachable run page(s) - the pr-payload-tests HTML may have changed","failed":[],"running":[]}\n' "$RUNS_OK"
+    fi
+    exit 0
+  fi
+  if [ "$RUNS_OK" -eq 0 ]; then
+    echo "No payload runs are still available (${RUNS_GONE} pruned, ${RUNS_ERROR} unreachable)"
+  else
+    echo "No payload jobs found in any run"
+    echo "NOTE: If payload runs exist but no jobs were found, the HTML structure may have changed."
+  fi
   exit 0
 fi
 
